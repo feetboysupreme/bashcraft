@@ -328,6 +328,7 @@
         <button data-tab="upload" class="media-tab chip-btn active px-3 py-1.5 rounded-lg text-xs whitespace-nowrap transition">Batch Upload</button>
         <button data-tab="bank" class="media-tab chip-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap text-slate-300 hover:bg-white/10 transition">My Bank <span id="bankTabCount" class="ml-1 text-[10px] opacity-80">(0)</span></button>
         <button data-tab="starter" class="media-tab chip-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap text-slate-300 hover:bg-white/10 transition">Starter Pack</button>
+        <button data-tab="ia" class="media-tab chip-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap text-slate-300 hover:bg-white/10 transition">Magazines (IA)</button>
         <button data-tab="wikimedia" class="media-tab chip-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap text-slate-300 hover:bg-white/10 transition">Wikimedia</button>
         <button data-tab="museums" class="media-tab chip-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap text-slate-300 hover:bg-white/10 transition">Museum Archives</button>
         <button data-tab="unsplash" class="media-tab chip-btn px-3 py-1.5 rounded-lg text-xs whitespace-nowrap text-slate-300 hover:bg-white/10 transition">Unsplash / URL</button>
@@ -576,16 +577,24 @@
         historyIndex: -1,
         // Media modal
         activeMediaTab: 'upload',
-        museumProvider: 'artic', // artic | met
+        museumProvider: 'commons_art', // commons_art | met | artic
         archiveResults: { wikimedia: [], museums: [], unsplash: [] },
-        archiveQuery: { wikimedia: 'ruins stone architecture', museums: 'classical sculpture landscape', unsplash: '' },
+        archiveQuery: { wikimedia: 'ruins stone architecture', museums: 'botanical', unsplash: '' },
         unsplashKey: '',
+        // Internet Archive Magazines / Books
+        iaFilter: 'magazines', // magazines | books
+        iaQuery: 'botanical',
+        iaResults: [],
+        iaActiveItem: null, // { identifier, title, pages, pageOffset, selectedPages: Set, hideExtraPages: true, loading, error }
+        iaImporting: false,
         // Clippings Bank (IndexedDB + Export/Import JSON)
         clippingsBank: [],
         bankFilterTag: 'All',
         bankSearchQuery: '',
         pendingBankCanvas: null,
         pendingBankTag: 'Props',
+        restoreMaskAfterBankSave: false,
+        clipExtractCounter: 1,
         // Export
         exportFormat: 'png',
         exportQuality: 0.92
@@ -3547,11 +3556,48 @@
         });
       }
 
-      function addImageFromUrl(url, title, opts = {}) {
+      function loadImageCorsSafe(url) {
+        return new Promise((resolve, reject) => {
+          if (url.startsWith('data:') || url.startsWith('blob:')) {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error('Image decode failed'));
+            img.src = url;
+            return;
+          }
+          const tryBlobFetch = () => {
+            fetch(url, { mode: 'cors', cache: 'reload' })
+              .then(r => {
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                return r.blob();
+              })
+              .then(blob => {
+                const objUrl = URL.createObjectURL(blob);
+                const img2 = new Image();
+                img2.onload = () => {
+                  URL.revokeObjectURL(objUrl);
+                  resolve(img2);
+                };
+                img2.onerror = () => {
+                  URL.revokeObjectURL(objUrl);
+                  reject(new Error('Blob decode failed'));
+                };
+                img2.src = objUrl;
+              })
+              .catch(err => reject(err));
+          };
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = () => resolve(img);
+          img.onerror = () => tryBlobFetch();
+          img.src = url;
+        });
+      }
+
+      async function addImageFromUrl(url, title, opts = {}) {
         showToast(`Loading "${title}"...`);
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
+        try {
+          const img = await loadImageCorsSafe(url);
           const layer = createLayerFromSource(img, title.slice(0, 30), opts);
           state.layers.push(layer);
           state.selectedLayerId = layer.id;
@@ -3561,11 +3607,9 @@
           updateMetaBadges();
           closeMediaModal();
           showToast(`Added "${layer.name}"`);
-        };
-        img.onerror = () => {
+        } catch (err) {
           showToast('Could not load image directly (host blocked cross-origin access)');
-        };
-        img.src = url;
+        }
       }
 
       // Procedural Photobash Utility Layers (Fog, Light Leak, Film Grain)
@@ -3665,20 +3709,49 @@
         const q = (query || '').trim();
         if (!q) return;
         state.archiveQuery.museums = q;
-        const label = state.museumProvider === 'artic' ? 'Art Institute of Chicago' : 'The Met Museum Open Access';
+        const label =
+          state.museumProvider === 'commons_art'
+            ? 'Commons Art & Prints'
+            : state.museumProvider === 'artic'
+              ? 'Art Institute of Chicago'
+              : 'The Met Open Access';
         renderArchiveStatus(`Searching ${label}...`);
         try {
-          if (state.museumProvider === 'artic') {
-            const url = `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(q)}&fields=id,title,artist_title,image_id,is_public_domain&limit=20`;
+          if (state.museumProvider === 'commons_art') {
+            const artQuery = `${q} (painting OR illustration OR engraving OR botanical OR museum OR print)`;
+            const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=20&gsrsearch=${encodeURIComponent(artQuery)}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=720&format=json&origin=*`;
             const res = await fetch(url);
             if (!res.ok) throw new Error('HTTP ' + res.status);
             const data = await res.json();
+            const pages = data.query && data.query.pages ? Object.values(data.query.pages) : [];
+            const items = pages
+              .filter(p => p.imageinfo && p.imageinfo[0] && /^image\/(jpeg|png|webp)/.test(p.imageinfo[0].mime || ''))
+              .map(p => {
+                const info = p.imageinfo[0];
+                const meta = info.extmetadata || {};
+                const artist = meta.Artist ? meta.Artist.value.replace(/<[^>]+>/g, '').trim().slice(0, 40) : '';
+                const lic = meta.LicenseShortName ? meta.LicenseShortName.value : 'Public Domain / CC';
+                return {
+                  title: (p.title || '').replace(/^File:/, '').replace(/\.[^.]+$/, ''),
+                  thumb: info.thumburl || info.url,
+                  full: info.thumburl || info.url,
+                  credit: artist ? `${artist} · ${lic}` : lic
+                };
+              });
+            state.archiveResults.museums = items;
+            renderMediaTabBody();
+          } else if (state.museumProvider === 'artic') {
+            const url = `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(q)}&fields=id,title,artist_title,image_id,is_public_domain&limit=20`;
+            const res = await fetch(url, { headers: { Accept: 'application/json' } });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const data = await res.json();
+            const iiifBase = (data.config && data.config.iiif_url) || 'https://www.artic.edu/iiif/2';
             const items = (data.data || [])
               .filter(a => a.image_id)
               .map(a => ({
                 title: a.title || 'Untitled Artwork',
-                thumb: `https://www.artic.edu/iiif/2/${a.image_id}/full/400,/0/default.jpg`,
-                full: `https://www.artic.edu/iiif/2/${a.image_id}/full/843,/0/default.jpg`,
+                thumb: `${iiifBase}/${a.image_id}/full/400,/0/default.jpg`,
+                full: `${iiifBase}/${a.image_id}/full/843,/0/default.jpg`,
                 credit: a.artist_title || 'Art Institute of Chicago (CC0)'
               }));
             state.archiveResults.museums = items;
@@ -3708,7 +3781,266 @@
             renderMediaTabBody();
           }
         } catch (err) {
-          renderArchiveStatus(`Could not reach ${label} right now. Check your connection or try Batch Upload / Starter Pack.`);
+          const grid = document.getElementById('archiveResultsContainer');
+          if (grid) {
+            const reason = err && err.message ? ` (${escapeHtml(err.message)})` : '';
+            grid.innerHTML = `
+              <div class="col-span-full py-6 px-3 text-center space-y-2.5 bg-slate-800/40 rounded-xl border border-white/10">
+                <p class="text-xs text-slate-300">${escapeHtml(label)} blocked or did not respond right now${reason}.</p>
+                <p class="text-[11px] text-slate-400">Some museum APIs rate-limit mobile browsers. Try one of these instead:</p>
+                <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  ${state.museumProvider !== 'commons_art' ? '<button type="button" id="fallbackCommonsBtn" class="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs">Search Commons Art &amp; Prints</button>' : ''}
+                  ${state.museumProvider !== 'met' ? '<button type="button" id="fallbackMetBtn" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100 text-xs">Try The Met Open Access</button>' : ''}
+                </div>
+              </div>
+            `;
+            const fbCommons = document.getElementById('fallbackCommonsBtn');
+            if (fbCommons) fbCommons.addEventListener('click', () => { state.museumProvider = 'commons_art'; renderMediaTabBody(); searchMuseums(q); });
+            const fbMet = document.getElementById('fallbackMetBtn');
+            if (fbMet) fbMet.addEventListener('click', () => { state.museumProvider = 'met'; renderMediaTabBody(); searchMuseums(q); });
+          }
+        }
+      }
+
+      // ============================================================
+      // INTERNET ARCHIVE MAGAZINES & BOOKS (IIIF MULTI-PAGE IMPORTER)
+      // ============================================================
+      function extractIaIdentifier(raw) {
+        const s = (raw || '').trim();
+        if (!s) return '';
+        const m = s.match(/archive\.org\/(?:details|download|metadata|stream)\/([^/?#]+)/i);
+        if (m && m[1]) return decodeURIComponent(m[1]);
+        return s.replace(/^\/+|\/+$/g, '');
+      }
+
+      async function searchInternetArchive(query) {
+        const q = (query || '').trim();
+        if (!q) return;
+        state.iaQuery = q;
+        state.iaActiveItem = null;
+        renderArchiveStatus('Searching Internet Archive...');
+        try {
+          const scope = state.iaFilter === 'magazines'
+            ? '(collection:magazine_rack OR collection:pulpmagazinearchive OR collection:periodicals OR subject:magazine OR subject:periodicals)'
+            : '(subject:illustrations OR subject:botanical OR subject:catalog OR subject:art OR collection:biodiversity OR mediatype:texts)';
+          const fullQ = `(${q}) AND mediatype:texts AND ${scope}`;
+          const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(fullQ)}&fl[]=identifier&fl[]=title&fl[]=date&fl[]=creator&fl[]=imagecount&sort[]=downloads+desc&rows=18&output=json`;
+          const res = await fetch(url);
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const data = await res.json();
+          const docs = (data.response && data.response.docs) || [];
+          state.iaResults = docs
+            .filter(d => d.identifier)
+            .map(d => ({
+              identifier: d.identifier,
+              title: Array.isArray(d.title) ? d.title[0] : (d.title || d.identifier),
+              date: d.date ? String(d.date).slice(0, 4) : '',
+              creator: Array.isArray(d.creator) ? d.creator[0] : (d.creator || 'Internet Archive'),
+              imagecount: Number(d.imagecount) || 0,
+              thumb: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`
+            }));
+          renderMediaTabBody();
+        } catch (err) {
+          renderArchiveStatus(`Could not reach Internet Archive right now (${err && err.message ? err.message : 'network error'}). Try again or paste an archive.org link directly.`);
+        }
+      }
+
+      function normalizeIiifPageUrls(rawIdOrService, identifier, idx) {
+        if (typeof rawIdOrService === 'string' && rawIdOrService.includes('/full/')) {
+          const base = rawIdOrService.replace(/\/full\/[^/]+\/0\/default\.(jpg|png|webp).*$/i, '');
+          return {
+            thumb: `${base}/full/240,/0/default.jpg`,
+            full: `${base}/full/1400,/0/default.jpg`
+          };
+        }
+        if (typeof rawIdOrService === 'string' && /^https?:\/\//i.test(rawIdOrService)) {
+          const clean = rawIdOrService.replace(/\/+$/, '');
+          return {
+            thumb: `${clean}/full/240,/0/default.jpg`,
+            full: `${clean}/full/1400,/0/default.jpg`
+          };
+        }
+        return {
+          thumb: `https://iiif.archive.org/iiif/${encodeURIComponent(identifier)}$${idx}/full/240,/0/default.jpg`,
+          full: `https://iiif.archive.org/iiif/${encodeURIComponent(identifier)}$${idx}/full/1400,/0/default.jpg`
+        };
+      }
+
+      async function openIaMagazinePages(identifier, fallbackTitle, fallbackCount = 0) {
+        const id = extractIaIdentifier(identifier);
+        if (!id) {
+          showToast('Enter a valid Archive.org URL or item ID');
+          return;
+        }
+        state.iaActiveItem = {
+          identifier: id,
+          title: fallbackTitle || id,
+          pages: [],
+          pageOffset: 0,
+          selectedPages: new Set([1]),
+          hideExtraPages: true,
+          loading: true,
+          error: null
+        };
+        renderMediaTabBody();
+
+        try {
+          let pages = [];
+          let resolvedTitle = fallbackTitle || id;
+
+          // 1. Try official IIIF 3.0 manifest
+          try {
+            const mRes = await fetch(`https://iiif.archive.org/iiif/3/${encodeURIComponent(id)}/manifest.json`);
+            if (mRes.ok) {
+              const manifest = await mRes.json();
+              if (manifest.label) {
+                const lbl = manifest.label.en || manifest.label.none || Object.values(manifest.label)[0];
+                if (Array.isArray(lbl) && lbl[0]) resolvedTitle = lbl[0];
+                else if (typeof lbl === 'string') resolvedTitle = lbl;
+              }
+              const canvases = Array.isArray(manifest.items) ? manifest.items : [];
+              canvases.forEach((canvas, idx) => {
+                const annoPage = canvas.items && canvas.items[0];
+                const anno = annoPage && annoPage.items && annoPage.items[0];
+                const body = anno && anno.body;
+                const svc = body && body.service && (Array.isArray(body.service) ? body.service[0] : body.service);
+                const svcUrl = (svc && (svc.id || svc['@id'])) || (body && body.id) || null;
+                const urls = normalizeIiifPageUrls(svcUrl, id, idx);
+                pages.push({ pageNum: idx + 1, thumb: urls.thumb, full: urls.full });
+              });
+            }
+          } catch (e) {}
+
+          // 2. Fallback: IIIF 2.0 manifest
+          if (!pages.length) {
+            try {
+              const m2Res = await fetch(`https://iiif.archive.org/iiif/${encodeURIComponent(id)}/manifest.json`);
+              if (m2Res.ok) {
+                const m2 = await m2Res.json();
+                if (typeof m2.label === 'string' && m2.label) resolvedTitle = m2.label;
+                const canvases = (m2.sequences && m2.sequences[0] && m2.sequences[0].canvases) || [];
+                canvases.forEach((canvas, idx) => {
+                  const resObj = canvas.images && canvas.images[0] && canvas.images[0].resource;
+                  const svc = resObj && resObj.service;
+                  const svcUrl = (svc && (svc['@id'] || svc.id)) || (resObj && (resObj['@id'] || resObj.id)) || null;
+                  const urls = normalizeIiifPageUrls(svcUrl, id, idx);
+                  pages.push({ pageNum: idx + 1, thumb: urls.thumb, full: urls.full });
+                });
+              }
+            } catch (e) {}
+          }
+
+          // 3. Fallback: metadata imagecount -> direct IIIF leaf URLs
+          if (!pages.length) {
+            let count = fallbackCount;
+            try {
+              const metaRes = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}`);
+              if (metaRes.ok) {
+                const meta = await metaRes.json();
+                if (meta.metadata && meta.metadata.title) {
+                  resolvedTitle = Array.isArray(meta.metadata.title) ? meta.metadata.title[0] : meta.metadata.title;
+                }
+                count = Number(meta.metadata && meta.metadata.imagecount) || count || 0;
+              }
+            } catch (e) {}
+            const safeCount = Math.min(Math.max(count || 12, 1), 300);
+            for (let i = 0; i < safeCount; i++) {
+              const urls = normalizeIiifPageUrls(null, id, i);
+              pages.push({ pageNum: i + 1, thumb: urls.thumb, full: urls.full });
+            }
+          }
+
+          if (!state.iaActiveItem || state.iaActiveItem.identifier !== id) return;
+          state.iaActiveItem.title = resolvedTitle;
+          state.iaActiveItem.pages = pages;
+          state.iaActiveItem.loading = false;
+          state.iaActiveItem.selectedPages = new Set(pages.length ? [1] : []);
+          renderMediaTabBody();
+        } catch (err) {
+          if (!state.iaActiveItem || state.iaActiveItem.identifier !== id) return;
+          state.iaActiveItem.loading = false;
+          state.iaActiveItem.error = 'Could not load pages for this item. It may be borrow-only (DRM) or have no page scans.';
+          renderMediaTabBody();
+        }
+      }
+
+      function parsePageRangeSpec(spec, maxPage) {
+        const out = [];
+        const parts = String(spec || '').split(',');
+        for (const raw of parts) {
+          const p = raw.trim();
+          if (!p) continue;
+          const m = p.match(/^(\d+)\s*-\s*(\d+)$/);
+          if (m) {
+            let a = Math.max(1, Math.min(maxPage, Number(m[1])));
+            let b = Math.max(1, Math.min(maxPage, Number(m[2])));
+            if (a > b) [a, b] = [b, a];
+            for (let k = a; k <= b; k++) out.push(k);
+          } else if (/^\d+$/.test(p)) {
+            const n = Number(p);
+            if (n >= 1 && n <= maxPage) out.push(n);
+          }
+        }
+        return Array.from(new Set(out)).sort((a, b) => a - b);
+      }
+
+      async function importSelectedIaPages() {
+        const active = state.iaActiveItem;
+        if (!active || state.iaImporting) return;
+        const nums = Array.from(active.selectedPages).sort((a, b) => a - b);
+        if (!nums.length) {
+          showToast('Tap at least one page to import');
+          return;
+        }
+        if (nums.length > 16) {
+          showToast('Import up to 16 pages at a time to keep iPhone memory smooth');
+          return;
+        }
+        state.iaImporting = true;
+        renderMediaTabBody();
+        const shortTitle = (active.title || active.identifier).slice(0, 18).trim();
+        let added = 0;
+        let firstNewLayerId = null;
+
+        for (let i = 0; i < nums.length; i++) {
+          const pNum = nums[i];
+          const pageObj = active.pages.find(p => p.pageNum === pNum);
+          if (!pageObj) continue;
+          const btn = document.getElementById('iaImportSelectedBtn');
+          if (btn) btn.textContent = `Importing page ${pNum} (${i + 1}/${nums.length})...`;
+          try {
+            const img = await loadImageCorsSafe(pageObj.full);
+            const layer = createLayerFromSource(img, `${shortTitle} p.${pNum}`, { fitMode: 'contain' });
+            if (active.hideExtraPages && added > 0) {
+              layer.visible = false;
+            }
+            state.layers.push(layer);
+            if (!firstNewLayerId) firstNewLayerId = layer.id;
+            added++;
+          } catch (e) {
+            console.warn('Skipped IA page', pNum, e);
+          }
+        }
+
+        state.iaImporting = false;
+        if (added > 0) {
+          state.selectedLayerId = firstNewLayerId;
+          state.mode = 'cutout';
+          state.cutoutTool = 'object';
+          pushHistory();
+          syncModeButtons();
+          render();
+          renderInspector();
+          updateMetaBadges();
+          closeMediaModal();
+          showToast(
+            added > 1 && active.hideExtraPages
+              ? `Imported ${added} magazine pages! Page ${nums[0]} is active; reveal others in Layers.`
+              : `Imported ${added} magazine page${added > 1 ? 's' : ''} as layer${added > 1 ? 's' : ''}!`
+          );
+        } else {
+          renderMediaTabBody();
+          showToast('Could not import those pages (item may be borrow-only / restricted)');
         }
       }
 
@@ -4282,6 +4614,17 @@
               <button id="resetMaskBtn" class="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs border border-white/10">Reset</button>
             </div>
 
+            <div class="grid grid-cols-2 gap-1.5">
+              <button id="cutExtractLayerBtn" class="py-1.5 px-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 text-[11px] font-medium border border-indigo-400/35 flex items-center justify-center gap-1">
+                <i data-lucide="layers" class="w-3.5 h-3.5"></i>
+                <span>Extract Layer &amp; Keep Page</span>
+              </button>
+              <button id="cutBankKeepBtn" class="py-1.5 px-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 text-[11px] font-medium border border-emerald-400/30 flex items-center justify-center gap-1">
+                <i data-lucide="bookmark-plus" class="w-3.5 h-3.5"></i>
+                <span>Bank &amp; Keep Page</span>
+              </button>
+            </div>
+
             ${state.cutoutTool === 'object' ? `
               <div class="space-y-2.5 bg-slate-800/50 rounded-xl p-2.5 border border-white/5">
                 <p class="text-[11px] text-slate-300 leading-snug">Brush loosely over any object—even past its edges. Release to snap to the silhouette automatically.</p>
@@ -4395,6 +4738,8 @@
             showToast(state.showEdgeMap ? 'Showing Sobel form edges' : 'Edge overlay hidden');
           });
           document.getElementById('cutSaveBankBtn').addEventListener('click', saveSelectedLayerToBank);
+          document.getElementById('cutExtractLayerBtn').addEventListener('click', () => extractCutoutAsNewLayer(layer));
+          document.getElementById('cutBankKeepBtn').addEventListener('click', () => saveSelectedLayerToBankAndRestore(layer));
           document.getElementById('resetMaskBtn').addEventListener('click', () => {
             const mCtx = layer.maskCanvas.getContext('2d');
             mCtx.globalCompositeOperation = 'source-over';
@@ -5082,6 +5427,203 @@
           return;
         }
 
+        if (state.activeMediaTab === 'ia') {
+          if (state.iaActiveItem) {
+            const active = state.iaActiveItem;
+            const pageSize = 24;
+            const total = active.pages.length;
+            const startIdx = active.pageOffset;
+            const endIdx = Math.min(total, startIdx + pageSize);
+            const slice = active.pages.slice(startIdx, endIdx);
+            const selCount = active.selectedPages.size;
+
+            mediaTabBody.innerHTML = `
+              <div class="flex items-center justify-between gap-2">
+                <button id="iaBackBtn" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs flex items-center gap-1">
+                  <i data-lucide="arrow-left" class="w-3.5 h-3.5"></i>
+                  <span>Back</span>
+                </button>
+                <div class="flex-1 min-w-0">
+                  <div class="text-xs font-semibold text-white truncate">${escapeHtml(active.title)}</div>
+                  <div class="text-[10px] text-slate-400">${total ? `${total} pages · Tap pages to select` : 'Loading manifest...'}</div>
+                </div>
+              </div>
+
+              ${active.loading ? `
+                <div class="py-10 text-center text-xs text-slate-400">Loading magazine pages from Internet Archive IIIF...</div>
+              ` : active.error ? `
+                <div class="py-8 text-center text-xs text-rose-300 bg-rose-500/10 rounded-xl p-4 border border-rose-400/20">${escapeHtml(active.error)}</div>
+              ` : `
+                <div class="bg-slate-800/60 rounded-xl p-2.5 border border-white/10 space-y-2">
+                  <div class="flex items-center gap-1.5">
+                    <input id="iaRangeInput" type="text" placeholder="Pages e.g. 1-6 or 2,5,8" class="flex-1 min-w-0 bg-slate-900 text-slate-100 text-xs rounded-lg px-2.5 py-1.5 border border-white/10 focus:outline-none focus:border-sky-400" />
+                    <button id="iaApplyRangeBtn" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100 text-[11px] shrink-0">Select Range</button>
+                    <button id="iaClearSelBtn" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] shrink-0 border border-white/10">Clear</button>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-[11px]">
+                    <label class="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                      <input id="iaHideExtraChk" type="checkbox" ${active.hideExtraPages ? 'checked' : ''} class="w-3.5 h-3.5 accent-sky-400" />
+                      <span>Hide extra pages after first</span>
+                    </label>
+                    <span class="text-sky-300 font-medium">${selCount} selected (max 16)</span>
+                  </div>
+                  <button id="iaImportSelectedBtn" type="button" ${state.iaImporting || !selCount ? 'disabled' : ''} class="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition">
+                    ${state.iaImporting ? 'Importing pages...' : `Import ${selCount} Page${selCount === 1 ? '' : 's'} as Layer${selCount === 1 ? '' : 's'}`}
+                  </button>
+                </div>
+
+                <div class="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Showing pages ${startIdx + 1}–${endIdx} of ${total}</span>
+                  <div class="flex items-center gap-1.5">
+                    <button id="iaPrevPageBtn" type="button" ${startIdx <= 0 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-slate-800 disabled:opacity-40 text-slate-200">Prev</button>
+                    <button id="iaNextPageBtn" type="button" ${endIdx >= total ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-slate-800 disabled:opacity-40 text-slate-200">Next</button>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                  ${slice.map(p => {
+                    const isSel = active.selectedPages.has(p.pageNum);
+                    return `
+                      <button type="button" data-iapage="${p.pageNum}" class="ia-page-tile relative rounded-xl overflow-hidden bg-slate-900 border-2 transition ${isSel ? 'border-sky-400 ring-2 ring-sky-400/30' : 'border-white/10 hover:border-white/30'}">
+                        <div class="aspect-[3/4] bg-slate-950 overflow-hidden">
+                          <img src="${escapeHtml(p.thumb)}" alt="Page ${p.pageNum}" loading="lazy" crossorigin="anonymous" class="w-full h-full object-cover" />
+                        </div>
+                        <div class="absolute top-1.5 right-1.5 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold ${isSel ? 'bg-sky-400 text-slate-950' : 'bg-slate-950/75 text-slate-300 border border-white/20'}">
+                          ${isSel ? '✓' : p.pageNum}
+                        </div>
+                        <div class="px-1.5 py-1 text-[10px] text-center ${isSel ? 'bg-sky-500/20 text-sky-200 font-semibold' : 'bg-slate-900/90 text-slate-300'}">p.${p.pageNum}</div>
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
+              `}
+            `;
+
+            document.getElementById('iaBackBtn').addEventListener('click', () => {
+              state.iaActiveItem = null;
+              renderMediaTabBody();
+            });
+            if (!active.loading && !active.error) {
+              document.getElementById('iaHideExtraChk').addEventListener('change', (e) => {
+                active.hideExtraPages = e.target.checked;
+              });
+              document.getElementById('iaClearSelBtn').addEventListener('click', () => {
+                active.selectedPages.clear();
+                renderMediaTabBody();
+              });
+              document.getElementById('iaApplyRangeBtn').addEventListener('click', () => {
+                const raw = document.getElementById('iaRangeInput').value;
+                const parsed = parsePageRangeSpec(raw, total);
+                if (!parsed.length) {
+                  showToast('Try a range like 1-6 or 2,5,9');
+                  return;
+                }
+                if (parsed.length > 16) {
+                  parsed.slice(0, 16).forEach(n => active.selectedPages.add(n));
+                  showToast('Added first 16 pages from range');
+                } else {
+                  parsed.forEach(n => active.selectedPages.add(n));
+                }
+                renderMediaTabBody();
+              });
+              document.getElementById('iaImportSelectedBtn').addEventListener('click', importSelectedIaPages);
+              document.getElementById('iaPrevPageBtn').addEventListener('click', () => {
+                active.pageOffset = Math.max(0, active.pageOffset - pageSize);
+                renderMediaTabBody();
+              });
+              document.getElementById('iaNextPageBtn').addEventListener('click', () => {
+                if (active.pageOffset + pageSize < total) {
+                  active.pageOffset += pageSize;
+                  renderMediaTabBody();
+                }
+              });
+              mediaTabBody.querySelectorAll('.ia-page-tile').forEach(btn => {
+                btn.addEventListener('click', () => {
+                  const n = Number(btn.dataset.iapage);
+                  if (active.selectedPages.has(n)) {
+                    active.selectedPages.delete(n);
+                  } else {
+                    if (active.selectedPages.size >= 16) {
+                      showToast('Max 16 pages per batch for smooth iPhone memory');
+                      return;
+                    }
+                    active.selectedPages.add(n);
+                  }
+                  renderMediaTabBody();
+                });
+              });
+            }
+            if (window.lucide) lucide.createIcons();
+            return;
+          }
+
+          const iaChips = ['botanical', 'popular science', 'vintage fashion', 'seed catalog', 'architecture', 'wildlife', 'pulp sci-fi'];
+          mediaTabBody.innerHTML = `
+            <div class="bg-slate-800/50 rounded-xl p-2.5 border border-white/10 space-y-2">
+              <div class="text-[11px] font-semibold text-slate-200">Paste an Internet Archive Magazine / Book Link or ID</div>
+              <div class="flex gap-2">
+                <input id="iaDirectInput" type="text" placeholder="archive.org/details/... or item ID" class="flex-1 min-w-0 bg-slate-900 text-slate-100 text-xs rounded-lg px-2.5 py-2 border border-white/10 focus:outline-none focus:border-sky-400" />
+                <button id="iaDirectOpenBtn" type="button" class="px-3 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white font-semibold text-xs shrink-0">Open Pages</button>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <button id="iaScopeMag" class="chip-btn ${state.iaFilter === 'magazines' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs">Magazines &amp; Zines</button>
+              <button id="iaScopeBooks" class="chip-btn ${state.iaFilter === 'books' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs">Illustrated Books &amp; Catalogs</button>
+            </div>
+
+            <form id="iaSearchForm" class="flex gap-2">
+              <input id="iaSearchInput" type="search" value="${escapeHtml(state.iaQuery)}" placeholder="Search Internet Archive magazines (e.g. botanical, 1960s)..." class="flex-1 bg-slate-900 text-slate-100 text-xs rounded-xl px-3 py-2.5 border border-white/10 focus:outline-none focus:border-sky-400" />
+              <button type="submit" class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs shrink-0">Search</button>
+            </form>
+
+            <div class="flex items-center gap-1.5 overflow-x-auto hide-scrollbar">
+              ${iaChips.map(c => `<button type="button" data-iachip="${escapeHtml(c)}" class="ia-chip px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 whitespace-nowrap border border-white/5">${escapeHtml(c)}</button>`).join('')}
+            </div>
+
+            <p class="text-[11px] text-slate-400">Pick a magazine, select pages to import as layers, then use <strong>Extract Layer &amp; Keep Page</strong> or <strong>Bank &amp; Keep Page</strong> in Cutout to clip multiple items per page.</p>
+
+            <div id="archiveResultsContainer" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              ${state.iaResults.length ? state.iaResults.map((item, idx) => `
+                <button type="button" data-iaidx="${idx}" class="ia-item-card group text-left rounded-xl overflow-hidden bg-slate-800/70 border border-white/10 hover:border-sky-400 transition">
+                  <div class="aspect-[3/4] bg-slate-900 overflow-hidden relative">
+                    <img src="${escapeHtml(item.thumb)}" alt="${escapeHtml(item.title)}" loading="lazy" class="w-full h-full object-cover group-hover:scale-105 transition" />
+                    ${item.imagecount ? `<span class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-slate-950/80 text-[10px] text-sky-300 border border-white/10">${item.imagecount} pgs</span>` : ''}
+                  </div>
+                  <div class="p-2">
+                    <div class="text-[11px] font-medium text-slate-100 truncate">${escapeHtml(item.title)}</div>
+                    <div class="text-[10px] text-slate-400 truncate">${escapeHtml([item.date, item.creator].filter(Boolean).join(' · '))}</div>
+                  </div>
+                </button>
+              `).join('') : '<div class="col-span-full py-6 text-center text-xs text-slate-400">Tap Search, pick a tag, or paste any archive.org link above.</div>'}
+            </div>
+          `;
+
+          document.getElementById('iaDirectOpenBtn').addEventListener('click', () => {
+            openIaMagazinePages(document.getElementById('iaDirectInput').value, '');
+          });
+          document.getElementById('iaScopeMag').addEventListener('click', () => { state.iaFilter = 'magazines'; renderMediaTabBody(); });
+          document.getElementById('iaScopeBooks').addEventListener('click', () => { state.iaFilter = 'books'; renderMediaTabBody(); });
+          document.getElementById('iaSearchForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            searchInternetArchive(document.getElementById('iaSearchInput').value);
+          });
+          mediaTabBody.querySelectorAll('.ia-chip').forEach(btn => {
+            btn.addEventListener('click', () => {
+              document.getElementById('iaSearchInput').value = btn.dataset.iachip;
+              searchInternetArchive(btn.dataset.iachip);
+            });
+          });
+          mediaTabBody.querySelectorAll('.ia-item-card').forEach(btn => {
+            btn.addEventListener('click', () => {
+              const item = state.iaResults[Number(btn.dataset.iaidx)];
+              if (item) openIaMagazinePages(item.identifier, item.title, item.imagecount);
+            });
+          });
+          if (window.lucide) lucide.createIcons();
+          return;
+        }
+
         if (state.activeMediaTab === 'wikimedia') {
           const chips = ['gothic ruins', 'stone texture', 'dramatic clouds', 'medieval armor', 'ancient statue', 'forest mist'];
           renderArchiveSearchView({
@@ -5096,16 +5638,18 @@
         }
 
         if (state.activeMediaTab === 'museums') {
-          const chips = ['landscape', 'sculpture', 'armor', 'botanical', 'architecture', 'portrait'];
+          const chips = ['botanical', 'landscape', 'sculpture', 'armor', 'architecture', 'portrait'];
           mediaTabBody.innerHTML = `
-            <div class="flex items-center gap-2">
-              <button id="provArtic" class="chip-btn ${state.museumProvider === 'artic' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs">Art Institute of Chicago</button>
-              <button id="provMet" class="chip-btn ${state.museumProvider === 'met' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs">The Met Open Access</button>
+            <div class="flex items-center gap-1.5 overflow-x-auto hide-scrollbar">
+              <button id="provCommonsArt" class="chip-btn ${state.museumProvider === 'commons_art' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">Commons Art &amp; Prints</button>
+              <button id="provMet" class="chip-btn ${state.museumProvider === 'met' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">The Met Open Access</button>
+              <button id="provArtic" class="chip-btn ${state.museumProvider === 'artic' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">Art Institute of Chicago</button>
             </div>
             <div id="museumSearchMount" class="space-y-3"></div>
           `;
-          document.getElementById('provArtic').addEventListener('click', () => { state.museumProvider = 'artic'; renderMediaTabBody(); });
+          document.getElementById('provCommonsArt').addEventListener('click', () => { state.museumProvider = 'commons_art'; renderMediaTabBody(); });
           document.getElementById('provMet').addEventListener('click', () => { state.museumProvider = 'met'; renderMediaTabBody(); });
+          document.getElementById('provArtic').addEventListener('click', () => { state.museumProvider = 'artic'; renderMediaTabBody(); });
           renderArchiveSearchView({
             mount: document.getElementById('museumSearchMount'),
             placeholder: 'Search public-domain museum archives...',
@@ -5198,7 +5742,7 @@
         return items.map((item, idx) => `
           <button data-arch-idx="${idx}" class="arch-card group text-left rounded-xl overflow-hidden bg-slate-800/70 border border-white/10 hover:border-sky-400 transition">
             <div class="aspect-square bg-slate-900 overflow-hidden">
-              <img src="${escapeHtml(item.thumb)}" alt="${escapeHtml(item.title)}" loading="lazy" class="w-full h-full object-cover group-hover:scale-105 transition" />
+              <img src="${escapeHtml(item.thumb)}" alt="${escapeHtml(item.title)}" loading="lazy" crossorigin="anonymous" class="w-full h-full object-cover group-hover:scale-105 transition" />
             </div>
             <div class="p-2">
               <div class="text-[11px] font-medium text-slate-100 truncate">${escapeHtml(item.title)}</div>
@@ -5540,14 +6084,93 @@
         });
       }
 
+      function resetLayerMaskFull(layer) {
+        if (!layer) return;
+        const mCtx = layer.maskCanvas.getContext('2d');
+        mCtx.globalCompositeOperation = 'source-over';
+        mCtx.fillStyle = '#ffffff';
+        mCtx.fillRect(0, 0, layer.maskCanvas.width, layer.maskCanvas.height);
+        layer.dirty = true;
+        state.lastWandAction = null;
+        state.lastObjectAction = null;
+      }
+
+      function extractCutoutAsNewLayer(layer) {
+        if (!layer) return;
+        if (layer.dirty) rebuildLayerCache(layer);
+        const srcC = layer.cachedCanvas;
+        const ctx = srcC.getContext('2d');
+        const w = srcC.width, h = srcC.height;
+        const data = ctx.getImageData(0, 0, w, h).data;
+        let minX = w, minY = h, maxX = -1, maxY = -1;
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            if (data[(y * w + x) * 4 + 3] > 10) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX < minX || maxY < minY) {
+          showToast('Cutout is empty—select an object first');
+          return;
+        }
+        const pad = 2;
+        minX = Math.max(0, minX - pad);
+        minY = Math.max(0, minY - pad);
+        maxX = Math.min(w - 1, maxX + pad);
+        maxY = Math.min(h - 1, maxY + pad);
+        const cw = maxX - minX + 1;
+        const ch = maxY - minY + 1;
+
+        const clipCanvas = document.createElement('canvas');
+        clipCanvas.width = cw;
+        clipCanvas.height = ch;
+        clipCanvas.getContext('2d').drawImage(srcC, minX, minY, cw, ch, 0, 0, cw, ch);
+
+        const newLayer = createLayerFromSource(clipCanvas, `Clip ${state.clipExtractCounter++} (${layer.name.slice(0, 14)})`, { fitMode: 'contain' });
+        // Preserve exact world position & scale of the clipped area relative to source page
+        const localCenterX = (minX + cw / 2) - w / 2;
+        const localCenterY = (minY + ch / 2) - h / 2;
+        const cos = Math.cos(layer.rotation), sin = Math.sin(layer.rotation);
+        const sx = layer.scale * (layer.flipX ? -1 : 1);
+        const sy = layer.scale * (layer.flipY ? -1 : 1);
+        newLayer.x = layer.x + (localCenterX * sx * cos - localCenterY * sy * sin);
+        newLayer.y = layer.y + (localCenterX * sx * sin + localCenterY * sy * cos);
+        newLayer.scale = layer.scale;
+        newLayer.rotation = layer.rotation;
+        newLayer.flipX = layer.flipX;
+        newLayer.flipY = layer.flipY;
+
+        state.layers.push(newLayer);
+        resetLayerMaskFull(layer);
+        // Keep the source page selected so user can immediately clip the next item from it
+        state.selectedLayerId = layer.id;
+        pushHistory();
+        render();
+        renderInspector();
+        updateMetaBadges();
+        showToast(`Extracted "${newLayer.name}" & restored page for next clip!`);
+      }
+
       function saveSelectedLayerToBank() {
         const layer = getSelectedLayer();
         if (!layer) {
           showToast('Select a layer to save');
           return;
         }
+        state.restoreMaskAfterBankSave = false;
         if (layer.dirty) rebuildLayerCache(layer);
         openSaveToBankModal(layer.cachedCanvas, layer.name, 'Props');
+      }
+
+      function saveSelectedLayerToBankAndRestore(layer) {
+        if (!layer) return;
+        state.restoreMaskAfterBankSave = true;
+        if (layer.dirty) rebuildLayerCache(layer);
+        openSaveToBankModal(layer.cachedCanvas, `${layer.name.slice(0, 20)} clip ${state.clipExtractCounter++}`, 'Props');
       }
 
       async function confirmSavePendingToBank() {
@@ -5566,11 +6189,23 @@
         state.clippingsBank.unshift(item);
         updateBankBadge();
         await persistClippingToDB(item);
+        const shouldRestore = state.restoreMaskAfterBankSave;
+        state.restoreMaskAfterBankSave = false;
         closeSaveBankModal();
+        if (shouldRestore) {
+          const layer = getSelectedLayer();
+          if (layer) {
+            resetLayerMaskFull(layer);
+            pushHistory();
+            render();
+          }
+          showToast(`Saved "${name}" to Bank & restored page for next clip!`);
+        } else {
+          showToast(`Saved "${name}" to Clippings Bank!`);
+        }
         if (!mediaModal.classList.contains('hidden') && state.activeMediaTab === 'bank') {
           renderMediaTabBody();
         }
-        showToast(`Saved "${name}" to Clippings Bank!`);
       }
 
       function exportBankJson() {
