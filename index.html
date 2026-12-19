@@ -580,7 +580,25 @@
         museumProvider: 'commons_art', // commons_art | met | artic
         archiveResults: { wikimedia: [], museums: [], unsplash: [] },
         archiveQuery: { wikimedia: 'ruins stone architecture', museums: 'botanical', unsplash: '' },
+        searchFieldScope: 'subject', // subject (Title & Subject) | artist (Artist / Maker) | all (All Text)
+        searchWholeWord: true, // true = strict whole-word boundaries, false = partial & plurals allowed
+        sourceCategoryFilter: {
+          wikimedia: 'all',
+          commons_art: 'all',
+          met: 'all',
+          artic: 'all',
+          smithsonian: 'all',
+          vam: 'all'
+        },
+        museumCache: {},
+        archivePager: {
+          wikimedia: { offset: 0, hasMore: false, loading: false, total: 0 },
+          museums: { offset: 0, page: 1, hasMore: false, loading: false, total: 0, metIds: [], metApiOffset: 0, siBroadMode: false },
+          ia: { page: 1, hasMore: false, loading: false, total: 0 },
+          unsplash: { page: 1, hasMore: false, loading: false, total: 0 }
+        },
         unsplashKey: '',
+        smithsonianKey: '',
         // Internet Archive Magazines / Books
         iaFilter: 'magazines', // magazines | books
         iaQuery: 'botanical',
@@ -603,6 +621,8 @@
       try {
         const savedKey = localStorage.getItem('bashcraft_unsplash_key');
         if (savedKey) state.unsplashKey = savedKey;
+        const savedSiKey = localStorage.getItem('bashcraft_si_key');
+        if (savedSiKey) state.smithsonianKey = savedSiKey;
       } catch (e) {}
 
       // DOM References
@@ -3682,125 +3702,636 @@
       // ============================================================
       // FREE ARCHIVE APIs (Wikimedia Commons, Met, Art Institute, Unsplash)
       // ============================================================
+      const SOURCE_CATEGORY_FILTERS = {
+        smithsonian: [
+          { id: 'all', label: 'All Objects', query: '', fallbackTerm: 'specimen' },
+          { id: 'drawings_art', label: 'Drawings & Art', query: 'AND (unit_code:CHNDM OR unit_code:SAAM OR unit_code:FSG OR unit_code:NPG OR unit_code:HMSG OR unit_code:NMAfA)', fallbackTerm: 'drawing' },
+          { id: 'botany', label: 'Botany / Plants', query: 'AND unit_code:NMNHBOTANY', fallbackTerm: 'botany' },
+          { id: 'fossils', label: 'Fossils', query: 'AND unit_code:NMNHPALEO', fallbackTerm: 'fossil' },
+          { id: 'specimens', label: 'Preserved Specimens', query: 'AND (unit_code:NMNHENTO OR unit_code:NMNHINV OR unit_code:NMNHBOTANY OR unit_code:NMNHFISHES OR unit_code:NMNHHERPS)', fallbackTerm: 'specimen' },
+          { id: 'minerals', label: 'Gems & Minerals', query: 'AND unit_code:NMNHMINSCI', fallbackTerm: 'mineral' },
+          { id: 'artifacts', label: 'Artifacts & Armor', query: 'AND (unit_code:NMNHANTHRO OR unit_code:NMAH OR unit_code:NASM)', fallbackTerm: 'artifact' }
+        ],
+        artic: [
+          { id: 'all', label: 'All Artworks', types: [], fallbackTerm: 'landscape' },
+          { id: 'drawings', label: 'Drawings & Prints', types: ['Drawing and Watercolor', 'Print'], fallbackTerm: 'drawing' },
+          { id: 'paintings', label: 'Paintings', types: ['Painting'], fallbackTerm: 'painting' },
+          { id: 'sculpture', label: 'Sculpture', types: ['Sculpture'], fallbackTerm: 'sculpture' },
+          { id: 'vessels', label: 'Vessels & Ceramics', types: ['Vessel', 'Ceramics'], fallbackTerm: 'vessel' },
+          { id: 'textiles', label: 'Textiles', types: ['Textile'], fallbackTerm: 'textile' },
+          { id: 'armor', label: 'Armor & Metal', types: ['Armor', 'Metalwork'], fallbackTerm: 'armor' },
+          { id: 'photos', label: 'Photographs', types: ['Photograph'], fallbackTerm: 'photograph' }
+        ],
+        met: [
+          { id: 'all', label: 'All Artworks', medium: '', fallbackTerm: 'botanical' },
+          { id: 'drawings', label: 'Drawings', medium: 'Drawings|Watercolors', fallbackTerm: 'drawing' },
+          { id: 'prints', label: 'Prints & Etchings', medium: 'Prints|Engravings|Etchings|Lithographs', fallbackTerm: 'print' },
+          { id: 'paintings', label: 'Paintings', medium: 'Paintings', fallbackTerm: 'landscape' },
+          { id: 'sculpture', label: 'Sculpture', medium: 'Sculpture|Bronzes', fallbackTerm: 'sculpture' },
+          { id: 'ceramics', label: 'Vessels & Ceramics', medium: 'Ceramics|Porcelain|Pottery|Terracotta', fallbackTerm: 'vessel' },
+          { id: 'textiles', label: 'Textiles & Costume', medium: 'Textiles|Silk|Costume', fallbackTerm: 'textile' },
+          { id: 'armor', label: 'Armor & Metal', medium: 'Armor|Metalwork|Arms|Gold|Silver', fallbackTerm: 'armor' },
+          { id: 'photos', label: 'Photographs', medium: 'Photographs', fallbackTerm: 'photograph' }
+        ],
+        vam: [
+          { id: 'all', label: 'All Objects', objType: '', fallbackTerm: 'botanical' },
+          { id: 'drawings', label: 'Drawings & Prints', objType: 'drawing print watercolour illustration', fallbackTerm: 'drawing' },
+          { id: 'paintings', label: 'Paintings', objType: 'painting', fallbackTerm: 'painting' },
+          { id: 'sculpture', label: 'Sculpture', objType: 'sculpture statue bust relief figure', fallbackTerm: 'sculpture' },
+          { id: 'ceramics', label: 'Vessels & Ceramics', objType: 'vessel vase bowl dish tile ceramic', fallbackTerm: 'vessel' },
+          { id: 'textiles', label: 'Textiles & Fashion', objType: 'textile garment dress fabric embroidery', fallbackTerm: 'textile' },
+          { id: 'metalwork', label: 'Armor & Metal', objType: 'armour weapon sword metalwork bronze', fallbackTerm: 'armour' },
+          { id: 'photos', label: 'Photographs', objType: 'photograph', fallbackTerm: 'photograph' }
+        ],
+        commons_art: [
+          { id: 'all', label: 'All Art & Plates', extra: '(painting OR illustration OR engraving OR drawing OR botanical OR museum OR print)', fallbackTerm: 'botanical' },
+          { id: 'drawings', label: 'Drawings & Sketches', extra: '(drawing OR sketch OR watercolor)', fallbackTerm: 'drawing' },
+          { id: 'botanical', label: 'Botanical Plates', extra: '(botanical OR herbarium OR flora)', fallbackTerm: 'botanical' },
+          { id: 'specimens', label: 'Fossils & Specimens', extra: '(fossil OR specimen OR shell OR entomology OR taxidermy)', fallbackTerm: 'fossil' },
+          { id: 'engravings', label: 'Engravings & Prints', extra: '(engraving OR etching OR lithograph)', fallbackTerm: 'engraving' },
+          { id: 'paintings', label: 'Paintings', extra: '(painting OR canvas)', fallbackTerm: 'painting' },
+          { id: 'sculpture', label: 'Sculpture & Relics', extra: '(sculpture OR statue OR relief OR vessel)', fallbackTerm: 'sculpture' }
+        ],
+        wikimedia: [
+          { id: 'all', label: 'All Media', extra: '', fallbackTerm: 'ruins' },
+          { id: 'specimens', label: 'Specimens & Fossils', extra: '(specimen OR fossil OR herbarium OR mineral OR skeleton)', fallbackTerm: 'fossil' },
+          { id: 'drawings', label: 'Drawings & Plates', extra: '(illustration OR drawing OR engraving OR plate)', fallbackTerm: 'illustration' },
+          { id: 'nature', label: 'Plants & Wildlife', extra: '(plant OR flower OR animal OR tree OR rock)', fallbackTerm: 'forest' },
+          { id: 'architecture', label: 'Ruins & Buildings', extra: '(architecture OR ruins OR facade OR castle OR temple)', fallbackTerm: 'gothic ruins' },
+          { id: 'objects', label: 'Props & Artifacts', extra: '(artifact OR armor OR vessel OR statue OR tool)', fallbackTerm: 'medieval armor' },
+          { id: 'textures', label: 'Textures & Surfaces', extra: '(texture OR surface OR stone OR bark OR metal)', fallbackTerm: 'stone texture' }
+        ]
+      };
+
+      function getActiveCategoryConfig(sourceKey) {
+        const list = SOURCE_CATEGORY_FILTERS[sourceKey] || [];
+        const activeId = state.sourceCategoryFilter[sourceKey] || 'all';
+        return list.find(c => c.id === activeId) || list[0] || { id: 'all', label: 'All', extra: '' };
+      }
+
+      function escapeRegExpStr(s) {
+        return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      }
+
+      function stripHtmlTags(s) {
+        return String(s || '').replace(/<[^>]+>/g, ' ').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
+      }
+
+      function extractQueryTokens(rawQuery) {
+        const q = String(rawQuery || '').trim();
+        if (!q || q === '*') return [];
+        const tokens = [];
+        const re = /"([^"]+)"|(\S+)/g;
+        let m;
+        while ((m = re.exec(q)) !== null) {
+          const tok = (m[1] || m[2] || '').replace(/^[,.;:!?()[\]]+|[,.;:!?()[\]]+$/g, '').trim();
+          if (tok && !/^(AND|OR|NOT)$/i.test(tok)) tokens.push(tok);
+        }
+        return tokens;
+      }
+
+      function formatExactQueryTokens(rawQuery, wholeWord) {
+        const tokens = extractQueryTokens(rawQuery);
+        if (!tokens.length) return rawQuery;
+        if (!wholeWord) return tokens.join(' ');
+        return tokens.map(t => `"${t}"`).join(' ');
+      }
+
+      function matchesSearchPrecision(rawQuery, candidateStrings, wholeWord) {
+        const tokens = extractQueryTokens(rawQuery);
+        if (!tokens.length) return true;
+        const haystack = (candidateStrings || [])
+          .filter(Boolean)
+          .map(stripHtmlTags)
+          .join(' | ');
+        if (!haystack) return false;
+        const lowerHaystack = haystack.toLowerCase();
+        return tokens.every(tok => {
+          if (wholeWord) {
+            const pattern = new RegExp(`(^|[^a-zA-Z0-9])${escapeRegExpStr(tok)}(?=$|[^a-zA-Z0-9])`, 'i');
+            return pattern.test(haystack);
+          }
+          return lowerHaystack.includes(tok.toLowerCase());
+        });
+      }
+
+      function getMuseumCacheKey(provider) {
+        const q = (state.archiveQuery.museums || '').trim().toLowerCase();
+        const cat = state.sourceCategoryFilter[provider] || 'all';
+        return `${provider}::${q}::${state.searchFieldScope}::${state.searchWholeWord ? '1' : '0'}::${cat}`;
+      }
+
       function snapWikiThumbStep(url, targetPx) {
         if (!url || !url.includes('/thumb/')) return url;
         return url.replace(/\/\d+px-([^/]+)$/, `/${targetPx}px-$1`);
       }
 
-      async function searchWikimedia(query) {
-        const q = (query || '').trim();
-        if (!q) return;
-        state.archiveQuery.wikimedia = q;
-        renderArchiveStatus('Searching Wikimedia Commons...');
-        try {
-          const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=18&gsrsearch=${encodeURIComponent(q)}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=330&format=json&origin=*`;
-          const res = await fetch(url);
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const data = await res.json();
-          const pages = data.query && data.query.pages ? Object.values(data.query.pages) : [];
-          const items = pages
-            .filter(p => p.imageinfo && p.imageinfo[0] && /^image\/(jpeg|png|webp)/.test(p.imageinfo[0].mime || ''))
-            .map(p => {
-              const info = p.imageinfo[0];
-              const lic = info.extmetadata && info.extmetadata.LicenseShortName
-                ? info.extmetadata.LicenseShortName.value
-                : 'Wikimedia Free';
-              const thumbUrl = snapWikiThumbStep(info.thumburl || info.url, 330);
-              const fullUrl = info.thumburl ? snapWikiThumbStep(info.thumburl, 960) : info.url;
-              return {
-                title: p.title.replace(/^File:/, '').replace(/\.[^.]+$/, ''),
-                thumb: thumbUrl,
-                full: fullUrl,
-                fallback: info.url,
-                credit: lic
-              };
-            });
-          state.archiveResults.wikimedia = items;
-          renderMediaTabBody();
-        } catch (err) {
-          renderArchiveStatus('Could not reach Wikimedia Commons right now. Check your internet connection or use Batch Upload / Starter Pack.');
-        }
+      function parseWikimediaPages(pages, q, checkPrecision = true) {
+        const scope = state.searchFieldScope;
+        const whole = state.searchWholeWord;
+        return pages
+          .filter(p => p.imageinfo && p.imageinfo[0] && /^image\/(jpeg|png|webp)/.test(p.imageinfo[0].mime || ''))
+          .map(p => {
+            const info = p.imageinfo[0];
+            const meta = info.extmetadata || {};
+            const cleanTitle = (p.title || '').replace(/^File:/, '').replace(/\.[^.]+$/, '');
+            const artist = meta.Artist ? stripHtmlTags(meta.Artist.value).slice(0, 42) : '';
+            const objName = meta.ObjectName ? stripHtmlTags(meta.ObjectName.value) : '';
+            const cats = meta.Categories ? stripHtmlTags(meta.Categories.value) : '';
+            const desc = meta.ImageDescription ? stripHtmlTags(meta.ImageDescription.value) : '';
+            const lic = meta.LicenseShortName ? stripHtmlTags(meta.LicenseShortName.value) : 'Public Domain / CC';
+
+            if (checkPrecision && q) {
+              const fields = scope === 'artist'
+                ? [artist, cleanTitle]
+                : scope === 'subject'
+                  ? [cleanTitle, objName, cats]
+                  : [cleanTitle, objName, cats, desc, artist];
+              if (!matchesSearchPrecision(q, fields, whole)) return null;
+            }
+
+            const thumbUrl = snapWikiThumbStep(info.thumburl || info.url, 330);
+            const fullUrl = info.thumburl ? snapWikiThumbStep(info.thumburl, 960) : info.url;
+            return {
+              title: cleanTitle,
+              thumb: thumbUrl,
+              full: fullUrl,
+              fallback: info.url,
+              credit: artist ? `${artist} · ${lic}` : lic
+            };
+          })
+          .filter(Boolean);
       }
 
-      async function searchMuseums(query) {
-        const q = (query || '').trim();
-        if (!q) return;
-        state.archiveQuery.museums = q;
-        const label =
-          state.museumProvider === 'commons_art'
-            ? 'Commons Art & Prints'
-            : state.museumProvider === 'artic'
-              ? 'Art Institute of Chicago'
-              : 'The Met Open Access';
-        renderArchiveStatus(`Searching ${label}...`);
+      async function searchWikimedia(query, append = false) {
+        const catCfg = getActiveCategoryConfig('wikimedia');
+        const q = ((query !== undefined ? query : state.archiveQuery.wikimedia) || '').trim() || catCfg.fallbackTerm || 'ruins';
+        const pager = state.archivePager.wikimedia;
+        if (append && (pager.loading || !pager.hasMore)) return;
+        if (!append) {
+          state.archiveQuery.wikimedia = q;
+          pager.offset = 0;
+          pager.hasMore = false;
+          pager.total = 0;
+          renderArchiveStatus('Searching Wikimedia Commons...');
+        }
+        pager.loading = true;
+        updateLoadMoreFooter('wikimedia');
         try {
-          if (state.museumProvider === 'commons_art') {
-            const artQuery = `${q} (painting OR illustration OR engraving OR botanical OR museum OR print)`;
-            const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=20&gsrsearch=${encodeURIComponent(artQuery)}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=330&format=json&origin=*`;
+          const formattedQ = formatExactQueryTokens(q, state.searchWholeWord);
+          const fullWikiQ = catCfg.extra ? `${formattedQ} ${catCfg.extra}` : formattedQ;
+          let collected = [];
+          let loops = 0;
+          let keepGoing = true;
+
+          while (keepGoing && collected.length < 12 && loops < 3) {
+            loops++;
+            const offsetParam = pager.offset ? `&gsroffset=${pager.offset}` : '';
+            const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=28${offsetParam}&gsrsearch=${encodeURIComponent(fullWikiQ)}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=330&format=json&origin=*`;
             const res = await fetch(url);
             if (!res.ok) throw new Error('HTTP ' + res.status);
             const data = await res.json();
             const pages = data.query && data.query.pages ? Object.values(data.query.pages) : [];
-            const items = pages
-              .filter(p => p.imageinfo && p.imageinfo[0] && /^image\/(jpeg|png|webp)/.test(p.imageinfo[0].mime || ''))
-              .map(p => {
-                const info = p.imageinfo[0];
-                const meta = info.extmetadata || {};
-                const artist = meta.Artist ? meta.Artist.value.replace(/<[^>]+>/g, '').trim().slice(0, 40) : '';
-                const lic = meta.LicenseShortName ? meta.LicenseShortName.value : 'Public Domain / CC';
-                const thumbUrl = snapWikiThumbStep(info.thumburl || info.url, 330);
-                const fullUrl = info.thumburl ? snapWikiThumbStep(info.thumburl, 960) : info.url;
-                return {
-                  title: (p.title || '').replace(/^File:/, '').replace(/\.[^.]+$/, ''),
-                  thumb: thumbUrl,
-                  full: fullUrl,
-                  fallback: info.url,
-                  credit: artist ? `${artist} · ${lic}` : lic
-                };
-              });
-            state.archiveResults.museums = items;
-            renderMediaTabBody();
-          } else if (state.museumProvider === 'artic') {
-            const url = `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(q)}&fields=id,title,artist_title,image_id,is_public_domain&limit=20`;
-            const res = await fetch(url, { headers: { Accept: 'application/json' } });
-            if (!res.ok) throw new Error('HTTP ' + res.status);
-            const data = await res.json();
-            const iiifBase = (data.config && data.config.iiif_url) || 'https://www.artic.edu/iiif/2';
-            const items = (data.data || [])
-              .filter(a => a.image_id)
-              .map(a => ({
-                title: a.title || 'Untitled Artwork',
-                thumb: `${iiifBase}/${a.image_id}/full/400,/0/default.jpg`,
-                full: `${iiifBase}/${a.image_id}/full/843,/0/default.jpg`,
-                credit: a.artist_title || 'Art Institute of Chicago (CC0)'
-              }));
-            state.archiveResults.museums = items;
-            renderMediaTabBody();
+            const batch = parseWikimediaPages(pages, q, true);
+            collected = collected.concat(batch);
+            const nextOffset = data.continue && data.continue.gsroffset ? Number(data.continue.gsroffset) : 0;
+            pager.offset = nextOffset;
+            pager.hasMore = nextOffset > 0 && pages.length > 0;
+            keepGoing = pager.hasMore;
+          }
+
+          pager.loading = false;
+          if (append) {
+            appendArchiveItems('wikimedia', collected);
           } else {
-            const searchUrl = `https://collectionapi.metmuseum.org/public/collection/v1/search?hasImages=true&isPublicDomain=true&q=${encodeURIComponent(q)}`;
-            const res = await fetch(searchUrl);
-            if (!res.ok) throw new Error('HTTP ' + res.status);
-            const data = await res.json();
-            const ids = (data.objectIDs || []).slice(0, 12);
-            const objs = await Promise.all(
-              ids.map(id =>
-                fetch(`https://collectionapi.metmuseum.org/public/collection/v1/objects/${id}`)
-                  .then(r => (r.ok ? r.json() : null))
-                  .catch(() => null)
-              )
-            );
-            const items = objs
-              .filter(o => o && o.primaryImageSmall)
-              .map(o => ({
-                title: o.title || 'Met Collection',
-                thumb: o.primaryImageSmall,
-                full: o.primaryImageSmall,
-                credit: o.artistDisplayName || 'The Met Open Access (CC0)'
-              }));
-            state.archiveResults.museums = items;
+            state.archiveResults.wikimedia = collected;
             renderMediaTabBody();
+            if (!collected.length) renderEmptyPrecisionFallback(q, 'Wikimedia Commons', () => searchWikimedia(q, false));
           }
         } catch (err) {
+          pager.loading = false;
+          if (!append) {
+            renderArchiveStatus('Could not reach Wikimedia Commons right now. Check your internet connection or use Batch Upload / Starter Pack.');
+          } else {
+            updateLoadMoreFooter('wikimedia');
+          }
+        }
+      }
+
+      async function searchMuseums(query, append = false) {
+        const provider = state.museumProvider;
+        const catCfg = getActiveCategoryConfig(provider);
+        const q = ((query !== undefined ? query : state.archiveQuery.museums) || '').trim() || catCfg.fallbackTerm || 'botanical';
+        const pager = state.archivePager.museums;
+        if (append && (pager.loading || !pager.hasMore)) return;
+        const label =
+          provider === 'commons_art'
+            ? 'Commons Art & Prints'
+            : provider === 'artic'
+              ? 'Art Institute of Chicago'
+              : provider === 'vam'
+                ? 'V&A Museum (London)'
+                : provider === 'smithsonian'
+                  ? 'Smithsonian Open Access'
+                  : 'The Met Open Access';
+        if (!append) {
+          state.archiveQuery.museums = q;
+          pager.offset = 0;
+          pager.page = 1;
+          pager.hasMore = false;
+          pager.total = 0;
+          pager.metIds = [];
+          pager.metApiOffset = 0;
+          pager.siBroadMode = false;
+          renderArchiveStatus(`Searching ${label}...`);
+        }
+        pager.loading = true;
+        updateLoadMoreFooter('museums');
+
+        const scope = state.searchFieldScope;
+        const whole = state.searchWholeWord;
+
+        try {
+          let newItems = [];
+
+          if (provider === 'commons_art') {
+            const formattedQ = formatExactQueryTokens(q, whole);
+            const artQuery = `${formattedQ} ${catCfg.extra || ''}`.trim();
+            let loops = 0;
+            let keepGoing = true;
+            while (keepGoing && newItems.length < 12 && loops < 3) {
+              loops++;
+              const offsetParam = pager.offset ? `&gsroffset=${pager.offset}` : '';
+              const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=28${offsetParam}&gsrsearch=${encodeURIComponent(artQuery)}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=330&format=json&origin=*`;
+              const res = await fetch(url);
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              const data = await res.json();
+              const pages = data.query && data.query.pages ? Object.values(data.query.pages) : [];
+              const batch = parseWikimediaPages(pages, q, true);
+              newItems = newItems.concat(batch);
+              const nextOffset = data.continue && data.continue.gsroffset ? Number(data.continue.gsroffset) : 0;
+              pager.offset = nextOffset;
+              pager.hasMore = nextOffset > 0 && pages.length > 0;
+              keepGoing = pager.hasMore;
+            }
+          } else if (provider === 'artic') {
+            const aicFields = 'id,title,artist_title,image_id,is_public_domain,artwork_type_title,classification_title,medium_display,subject_titles,term_titles';
+            let loops = 0;
+            let keepGoing = true;
+            while (keepGoing && newItems.length < 12 && loops < 3) {
+              loops++;
+              const mustClauses = [
+                { term: { is_public_domain: true } },
+                { exists: { field: 'image_id' } }
+              ];
+              if (catCfg.types && catCfg.types.length === 1) {
+                mustClauses.push({ match_phrase: { artwork_type_title: catCfg.types[0] } });
+              } else if (catCfg.types && catCfg.types.length > 1) {
+                mustClauses.push({
+                  bool: {
+                    should: catCfg.types.map(t => ({ match_phrase: { artwork_type_title: t } })),
+                    minimum_should_match: 1
+                  }
+                });
+              }
+              if (scope === 'artist') {
+                mustClauses.push({ match: { artist_title: q } });
+              } else if (scope === 'subject') {
+                mustClauses.push({
+                  bool: {
+                    should: [
+                      { match: { title: q } },
+                      { match: { subject_titles: q } },
+                      { match: { term_titles: q } },
+                      { match: { classification_title: q } },
+                      { match: { artwork_type_title: q } },
+                      { match: { medium_display: q } }
+                    ],
+                    minimum_should_match: 1
+                  }
+                });
+              }
+              const payload = {
+                fields: aicFields.split(','),
+                limit: 36,
+                page: pager.page,
+                query: { bool: { must: mustClauses } }
+              };
+              if (scope === 'all') payload.q = q;
+
+              let res = await fetch(
+                `https://api.artic.edu/api/v1/artworks/search?params=${encodeURIComponent(JSON.stringify(payload))}`,
+                { headers: { Accept: 'application/json' } }
+              );
+              if (!res.ok) {
+                const fallbackUrl = `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(q)}&query[term][is_public_domain]=true&fields=${aicFields}&limit=36&page=${pager.page}`;
+                res = await fetch(fallbackUrl, { headers: { Accept: 'application/json' } });
+              }
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              const data = await res.json();
+              const iiifBase = (data.config && data.config.iiif_url) || 'https://www.artic.edu/iiif/2';
+              const rows = data.data || [];
+              const filtered = rows
+                .filter(a => {
+                  if (!a.image_id) return false;
+                  if (catCfg.types && catCfg.types.length) {
+                    const artType = (a.artwork_type_title || '') + ' ' + (a.classification_title || '');
+                    const okType = catCfg.types.some(t => artType.toLowerCase().includes(t.toLowerCase()));
+                    if (!okType) return false;
+                  }
+                  const targetFields = scope === 'artist'
+                    ? [a.artist_title]
+                    : scope === 'subject'
+                      ? [a.title, a.artwork_type_title, a.classification_title, a.medium_display, ...(a.subject_titles || []), ...(a.term_titles || [])]
+                      : [a.title, a.artist_title, a.artwork_type_title, a.classification_title, a.medium_display, ...(a.subject_titles || []), ...(a.term_titles || [])];
+                  if (scope === 'all' && !whole) return true;
+                  return matchesSearchPrecision(q, targetFields, whole);
+                })
+                .map(a => ({
+                  title: a.title || 'Untitled Artwork',
+                  thumb: `${iiifBase}/${a.image_id}/full/400,/0/default.jpg`,
+                  full: `${iiifBase}/${a.image_id}/full/843,/0/default.jpg`,
+                  badge: a.artwork_type_title || '',
+                  credit: a.artist_title || 'Art Institute of Chicago (CC0)'
+                }));
+              newItems = newItems.concat(filtered);
+              const pg = data.pagination || {};
+              pager.total = Number(pg.total) || 0;
+              pager.hasMore = pg.current_page && pg.total_pages ? pg.current_page < pg.total_pages : rows.length >= 36;
+              pager.page += 1;
+              keepGoing = pager.hasMore;
+            }
+          } else if (provider === 'smithsonian') {
+            const apiKey = (state.smithsonianKey || '').trim() || 'DEMO_KEY';
+            const formattedQ = formatExactQueryTokens(q, whole);
+            const fieldExpr = scope === 'artist'
+              ? `name:(${formattedQ})`
+              : `(${formattedQ})`;
+            const catClause = catCfg.query ? ` ${catCfg.query}` : '';
+
+            const fetchSiBatch = async (withCc0, startIdx) => {
+              const cc0Part = withCc0 ? ' AND media_usage:CC0' : '';
+              const siQuery = `${fieldExpr} AND online_media_type:Images AND online_visual_material:true${cc0Part} AND type:edanmdm${catClause} -unit_code:SIA -unit_code:SIL -ledger -"catalog card"`;
+              const siUrl = `https://api.si.edu/openaccess/api/v1.0/search?q=${encodeURIComponent(siQuery)}&rows=100&start=${startIdx}&api_key=${encodeURIComponent(apiKey)}`;
+              const res = await fetch(siUrl);
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              return res.json();
+            };
+
+            const ftVals = (arr) => Array.isArray(arr) ? arr.map(x => x && x.content).filter(Boolean) : [];
+            const normalizeMediaKey = (u) => String(u || '').replace(/[?&]max(?:_w|_h)?=\d+/gi, '').trim();
+            const DOC_LEDGER_RE = /\b(ledger|catalog\s*(?:card|page|sheet|book|entry|ledger)?|catalogue|register|logbook|field\s*(?:note|book)s?|index\s*card|microfilm|manuscript|correspondence|finding\s*aid|transcript|archive\s*box|handwritten)\b/i;
+            const DOC_OBJTYPE_RE = /^\s*(archival\s*materials?|documents?|manuscripts?|correspondence|ledgers?|catalog\s*cards?|field\s*notes?|finding\s*aids?|electronic\s*resources?|web\s*sites?)\s*$/i;
+            const BIRD_MAMMAL_VISUAL_RE = /\b(skin|skull|skeleton|mount|taxidermy|egg|nest|feather|wing|dorsal|ventral|lateral|specimen|photograph|photo|illustration|drawing|painting|plate|live)\b/i;
+
+            const parseSiRows = (rows) => {
+              // 1. Detect shared multi-entry ledger page URLs (2+ distinct specimen records sharing the same scan)
+              const mediaKeyCounts = new Map();
+              for (const row of rows) {
+                const dnr = row.content && row.content.descriptiveNonRepeating;
+                const mediaList = (dnr && dnr.online_media && dnr.online_media.media) || [];
+                const seenOnRow = new Set();
+                for (const m of mediaList) {
+                  if (!m) continue;
+                  const k = normalizeMediaKey(m.idsId || m.thumbnail || m.content);
+                  if (k && !seenOnRow.has(k)) {
+                    seenOnRow.add(k);
+                    mediaKeyCounts.set(k, (mediaKeyCounts.get(k) || 0) + 1);
+                  }
+                }
+              }
+
+              const out = [];
+              const seenThumbs = new Set();
+              const addMaxW = (u, w) => {
+                if (!u || !u.includes('ids.si.edu/ids/deliveryService')) return u;
+                if (/max_w=\d+/i.test(u)) return u.replace(/max_w=\d+/i, `max_w=${w}`);
+                return u + (u.includes('?') ? '&' : '?') + `max_w=${w}`;
+              };
+
+              for (const row of rows) {
+                if (row.type && row.type !== 'edanmdm') continue;
+                const dnr = (row.content && row.content.descriptiveNonRepeating) || {};
+                const unitCode = dnr.unit_code || row.unitCode || '';
+                if (unitCode === 'SIA' || unitCode === 'SIL') continue;
+
+                const idxStruct = (row.content && row.content.indexedStructured) || {};
+                const ft = (row.content && row.content.freetext) || {};
+                const objTypes = [...(idxStruct.object_type || []), ...ftVals(ft.objectType)];
+                if (objTypes.length && objTypes.every(t => DOC_OBJTYPE_RE.test(t))) continue;
+
+                const notesTxt = ftVals(ft.notes).join(' ');
+                const mediaList = (dnr.online_media && dnr.online_media.media) || [];
+
+                const imgMedia = mediaList.find(m => {
+                  if (!m || (!m.thumbnail && !m.content)) return false;
+                  if (/pdf|audio|video|3d|html|electronic/i.test(m.type || '')) return false;
+                  const mKey = normalizeMediaKey(m.idsId || m.thumbnail || m.content);
+                  if (mKey && (mediaKeyCounts.get(mKey) || 0) > 1) return false;
+                  const metaStr = [m.caption, m.summary, m.idsId, m.content].filter(Boolean).join(' ');
+                  if (DOC_LEDGER_RE.test(metaStr)) return false;
+                  if ((unitCode === 'NMNHBIRDS' || unitCode === 'NMNHMAMMALS')) {
+                    const capStr = [m.caption, m.summary, ...objTypes].filter(Boolean).join(' ');
+                    if (!BIRD_MAMMAL_VISUAL_RE.test(capStr) || /ledger|catalog\s*page/i.test(notesTxt)) return false;
+                  }
+                  return true;
+                });
+                if (!imgMedia) continue;
+
+                const title = row.title || (dnr.title && dnr.title.content) || 'Smithsonian Collection';
+                const subjectFields = [
+                  title,
+                  ...objTypes,
+                  ...(idxStruct.topic || []),
+                  ...(idxStruct.scientific_name || []),
+                  ...(idxStruct.common_name || []),
+                  ...(idxStruct.tax_family || []),
+                  ...ftVals(ft.topic),
+                  ...ftVals(ft.taxonomicName)
+                ];
+                const artistFields = [...(idxStruct.name || []), ...ftVals(ft.name)];
+                const targetFields = scope === 'artist'
+                  ? artistFields
+                  : scope === 'subject'
+                    ? subjectFields
+                    : [...subjectFields, ...artistFields, ...ftVals(ft.physicalDescription), notesTxt];
+
+                if (!matchesSearchPrecision(q, targetFields, whole)) continue;
+
+                const rawContent = imgMedia.content || imgMedia.thumbnail;
+                const rawThumb = imgMedia.thumbnail || imgMedia.content;
+                const dedupeKey = normalizeMediaKey(rawThumb);
+                if (seenThumbs.has(dedupeKey)) continue;
+                seenThumbs.add(dedupeKey);
+
+                const source = dnr.data_source || 'Smithsonian Open Access';
+                const shortBadge = objTypes[0] ? String(objTypes[0]).slice(0, 22) : '';
+                out.push({
+                  title,
+                  thumb: addMaxW(rawThumb, 400),
+                  full: addMaxW(rawContent, 1100),
+                  fallback: rawThumb,
+                  badge: shortBadge,
+                  credit: source
+                });
+              }
+              return out;
+            };
+
+            let data = await fetchSiBatch(!pager.siBroadMode, pager.offset);
+            let rows = (data.response && data.response.rows) || [];
+            newItems = parseSiRows(rows);
+
+            if (!append && newItems.length < 6 && !pager.siBroadMode) {
+              const broadData = await fetchSiBatch(false, 0);
+              const broadRows = (broadData.response && broadData.response.rows) || [];
+              const broadItems = parseSiRows(broadRows);
+              const seen = new Set(newItems.map(x => x.thumb));
+              broadItems.forEach(it => { if (!seen.has(it.thumb)) { seen.add(it.thumb); newItems.push(it); } });
+              if ((broadData.response && broadData.response.rowCount || 0) > (data.response && data.response.rowCount || 0)) {
+                data = broadData;
+                rows = broadRows;
+                pager.siBroadMode = true;
+              }
+            }
+            const totalRows = Number(data.response && data.response.rowCount) || 0;
+            pager.total = totalRows;
+            pager.offset += 100;
+            pager.hasMore = pager.offset < totalRows && rows.length > 0;
+          } else if (provider === 'vam') {
+            let loops = 0;
+            let keepGoing = true;
+            while (keepGoing && newItems.length < 12 && loops < 3) {
+              loops++;
+              const formattedQ = formatExactQueryTokens(q, whole);
+              const qParam = scope === 'artist'
+                ? `q_actor=${encodeURIComponent(formattedQ)}`
+                : scope === 'subject'
+                  ? `q_object_name=${encodeURIComponent(formattedQ)}`
+                  : `q=${encodeURIComponent(formattedQ)}`;
+              const typeParam = catCfg.objType ? `&q_object_type=${encodeURIComponent(catCfg.objType)}` : '';
+              const vamUrl = `https://api.vam.ac.uk/v2/objects/search?${qParam}${typeParam}&images_exist=1&page_size=36&page=${pager.page}`;
+              const res = await fetch(vamUrl);
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              const data = await res.json();
+              const recs = data.records || [];
+              const filtered = recs
+                .filter(r => {
+                  if (!r._primaryImageId) return false;
+                  const maker = (r._primaryMaker && r._primaryMaker.name) || '';
+                  if (scope === 'artist') {
+                    return matchesSearchPrecision(q, [maker], whole);
+                  }
+                  if (scope === 'subject') {
+                    return matchesSearchPrecision(q, [r._primaryTitle, r.objectType], whole);
+                  }
+                  if (whole) {
+                    return matchesSearchPrecision(q, [r._primaryTitle, r.objectType, maker, r._primaryPlace], true);
+                  }
+                  return true;
+                })
+                .map(r => ({
+                  title: r._primaryTitle || r.objectType || 'V&A Artwork',
+                  thumb: `https://framemark.vam.ac.uk/collections/${r._primaryImageId}/full/!400,400/0/default.jpg`,
+                  full: `https://framemark.vam.ac.uk/collections/${r._primaryImageId}/full/!1000,1000/0/default.jpg`,
+                  badge: r.objectType || '',
+                  credit: (r._primaryMaker && r._primaryMaker.name) || 'V&A Museum, London'
+                }));
+              newItems = newItems.concat(filtered);
+              const info = data.info || {};
+              pager.total = Number(info.record_count) || 0;
+              pager.hasMore = info.page && info.pages ? info.page < info.pages : recs.length >= 36;
+              pager.page += 1;
+              keepGoing = pager.hasMore;
+            }
+          } else {
+            // The Met Open Access v1.1 with field flags & medium filter
+            const medParam = catCfg.medium ? `&medium=${encodeURIComponent(catCfg.medium)}` : '';
+            if (!pager.metIds.length || pager.offset >= pager.metIds.length) {
+              if (scope === 'subject' && pager.metApiOffset === 0) {
+                // Query both title=true and tags=true in parallel (Met returns 0 if combined on one URL)
+                const [tRes, tagRes] = await Promise.all([
+                  fetch(`https://collectionapi.metmuseum.org/public/collection/v1.1/search?hasImages=true&isPublicDomain=true&title=true${medParam}&limit=150&offset=0&q=${encodeURIComponent(q)}`),
+                  fetch(`https://collectionapi.metmuseum.org/public/collection/v1.1/search?hasImages=true&isPublicDomain=true&tags=true${medParam}&limit=150&offset=0&q=${encodeURIComponent(q)}`)
+                ]);
+                if (!tRes.ok && !tagRes.ok) throw new Error('HTTP ' + tRes.status);
+                const tData = tRes.ok ? await tRes.json() : {};
+                const tagData = tagRes.ok ? await tagRes.json() : {};
+                const merged = Array.from(new Set([...(tData.objectIDs || []), ...(tagData.objectIDs || [])]));
+                pager.total = merged.length;
+                pager.metIds = merged;
+                pager.metApiOffset = merged.length;
+              } else {
+                const scopeFlag = scope === 'artist' ? '&artistOrCulture=true' : scope === 'subject' ? '&title=true' : '';
+                const searchUrl = `https://collectionapi.metmuseum.org/public/collection/v1.1/search?hasImages=true&isPublicDomain=true${scopeFlag}${medParam}&limit=120&offset=${pager.metApiOffset}&q=${encodeURIComponent(q)}`;
+                const res = await fetch(searchUrl);
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const data = await res.json();
+                const fetchedIds = data.objectIDs || [];
+                pager.total = Number(data.total) || fetchedIds.length;
+                pager.metIds = pager.metIds.concat(fetchedIds);
+                pager.metApiOffset += fetchedIds.length;
+              }
+            }
+
+            let loops = 0;
+            while (newItems.length < 10 && pager.offset < pager.metIds.length && loops < 3) {
+              loops++;
+              const batchIds = pager.metIds.slice(pager.offset, pager.offset + 16);
+              pager.offset += batchIds.length;
+              const objs = await Promise.all(
+                batchIds.map(id =>
+                  fetch(`https://collectionapi.metmuseum.org/public/collection/v1/objects/${id}`)
+                    .then(r => (r.ok ? r.json() : null))
+                    .catch(() => null)
+                )
+              );
+              const matched = objs
+                .filter(o => {
+                  if (!o || !o.primaryImageSmall) return false;
+                  const tagsList = Array.isArray(o.tags) ? o.tags.map(t => t && t.term).filter(Boolean) : [];
+                  const targetFields = scope === 'artist'
+                    ? [o.artistDisplayName, o.artistAlphaSort, o.culture]
+                    : scope === 'subject'
+                      ? [o.title, o.objectName, o.classification, o.medium, ...tagsList]
+                      : [o.title, o.objectName, o.classification, o.medium, o.artistDisplayName, o.culture, o.department, ...tagsList];
+                  if (scope === 'all' && !whole) return true;
+                  return matchesSearchPrecision(q, targetFields, whole);
+                })
+                .map(o => ({
+                  title: o.title || 'Met Collection',
+                  thumb: o.primaryImageSmall,
+                  full: o.primaryImage || o.primaryImageSmall,
+                  fallback: o.primaryImageSmall,
+                  badge: o.objectName || o.classification || '',
+                  credit: o.artistDisplayName || o.culture || 'The Met Open Access (CC0)'
+                }));
+              newItems = newItems.concat(matched);
+            }
+            pager.hasMore = pager.offset < pager.metIds.length || pager.metApiOffset < pager.total;
+          }
+
+          pager.loading = false;
+          if (append) {
+            appendArchiveItems('museums', newItems);
+          } else {
+            state.archiveResults.museums = newItems;
+            renderMediaTabBody();
+            if (!newItems.length) {
+              renderEmptyPrecisionFallback(q, label, () => searchMuseums(q, false));
+            }
+          }
+          state.museumCache[provider] = {
+            sig: getMuseumCacheKey(provider),
+            items: state.archiveResults.museums.slice(),
+            pager: JSON.parse(JSON.stringify(pager))
+          };
+        } catch (err) {
+          pager.loading = false;
+          if (append) {
+            updateLoadMoreFooter('museums');
+            return;
+          }
           const grid = document.getElementById('archiveResultsContainer');
           if (grid) {
             const reason = err && err.message ? ` (${escapeHtml(err.message)})` : '';
@@ -3809,15 +4340,56 @@
                 <p class="text-xs text-slate-300">${escapeHtml(label)} blocked or did not respond right now${reason}.</p>
                 <p class="text-[11px] text-slate-400">Some museum APIs rate-limit mobile browsers. Try one of these instead:</p>
                 <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  ${state.museumProvider !== 'commons_art' ? '<button type="button" id="fallbackCommonsBtn" class="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs">Search Commons Art &amp; Prints</button>' : ''}
-                  ${state.museumProvider !== 'met' ? '<button type="button" id="fallbackMetBtn" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100 text-xs">Try The Met Open Access</button>' : ''}
+                  ${provider !== 'artic' ? '<button type="button" id="fallbackArticBtn" class="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs">Try Art Institute of Chicago</button>' : ''}
+                  ${provider !== 'commons_art' ? '<button type="button" id="fallbackCommonsBtn" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100 text-xs">Search Commons Art &amp; Prints</button>' : ''}
+                  ${provider !== 'met' ? '<button type="button" id="fallbackMetBtn" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100 text-xs">Try The Met Open Access</button>' : ''}
                 </div>
               </div>
             `;
+            const fbArtic = document.getElementById('fallbackArticBtn');
+            if (fbArtic) fbArtic.addEventListener('click', () => switchMuseumProvider('artic'));
             const fbCommons = document.getElementById('fallbackCommonsBtn');
-            if (fbCommons) fbCommons.addEventListener('click', () => { state.museumProvider = 'commons_art'; renderMediaTabBody(); searchMuseums(q); });
+            if (fbCommons) fbCommons.addEventListener('click', () => switchMuseumProvider('commons_art'));
             const fbMet = document.getElementById('fallbackMetBtn');
-            if (fbMet) fbMet.addEventListener('click', () => { state.museumProvider = 'met'; renderMediaTabBody(); searchMuseums(q); });
+            if (fbMet) fbMet.addEventListener('click', () => switchMuseumProvider('met'));
+          }
+        }
+      }
+
+      function renderEmptyPrecisionFallback(q, label, retryFn) {
+        const grid = document.getElementById('archiveResultsContainer');
+        if (!grid) return;
+        const canRelaxWord = state.searchWholeWord;
+        const canRelaxScope = state.searchFieldScope !== 'all';
+        grid.innerHTML = `
+          <div class="col-span-full py-6 px-3 text-center space-y-2.5 bg-slate-800/40 rounded-xl border border-white/10">
+            <p class="text-xs text-slate-200">No ${state.searchWholeWord ? 'exact whole-word' : ''} matches for "${escapeHtml(q)}" in ${escapeHtml(label)} (${state.searchFieldScope === 'artist' ? 'Artist / Maker' : state.searchFieldScope === 'subject' ? 'Title & Subject' : 'All Text'}).</p>
+            <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
+              ${canRelaxWord ? '<button type="button" id="relaxWholeWordBtn" class="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs">Include Plurals &amp; Partial Words</button>' : ''}
+              ${canRelaxScope ? '<button type="button" id="relaxScopeBtn" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100 text-xs">Search All Metadata Text</button>' : ''}
+            </div>
+          </div>
+        `;
+        const rw = document.getElementById('relaxWholeWordBtn');
+        if (rw) rw.addEventListener('click', () => { state.searchWholeWord = false; renderMediaTabBody(); retryFn(); });
+        const rs = document.getElementById('relaxScopeBtn');
+        if (rs) rs.addEventListener('click', () => { state.searchFieldScope = 'all'; renderMediaTabBody(); retryFn(); });
+      }
+
+      function switchMuseumProvider(nextProvider) {
+        state.museumProvider = nextProvider;
+        const cached = state.museumCache[nextProvider];
+        const expectedSig = getMuseumCacheKey(nextProvider);
+        if (cached && cached.sig === expectedSig && cached.items.length) {
+          state.archiveResults.museums = cached.items.slice();
+          Object.assign(state.archivePager.museums, JSON.parse(JSON.stringify(cached.pager)));
+          renderMediaTabBody();
+        } else {
+          state.archiveResults.museums = [];
+          state.archivePager.museums.hasMore = false;
+          renderMediaTabBody();
+          if ((state.archiveQuery.museums || '').trim()) {
+            searchMuseums(state.archiveQuery.museums, false);
           }
         }
       }
@@ -3833,23 +4405,38 @@
         return s.replace(/^\/+|\/+$/g, '');
       }
 
-      async function searchInternetArchive(query) {
+      async function searchInternetArchive(query, append = false) {
         const q = (query || '').trim();
         if (!q) return;
-        state.iaQuery = q;
-        state.iaActiveItem = null;
-        renderArchiveStatus('Searching Internet Archive...');
+        const pager = state.archivePager.ia;
+        if (append && (pager.loading || !pager.hasMore)) return;
+        if (!append) {
+          state.iaQuery = q;
+          state.iaActiveItem = null;
+          pager.page = 1;
+          pager.hasMore = false;
+          pager.total = 0;
+          renderArchiveStatus('Searching Internet Archive...');
+        }
+        pager.loading = true;
+        updateLoadMoreFooter('ia');
         try {
+          const formattedQ = formatExactQueryTokens(q, state.searchWholeWord);
+          const qFieldExpr = state.searchFieldScope === 'artist'
+            ? `creator:(${formattedQ})`
+            : state.searchFieldScope === 'subject'
+              ? `(title:(${formattedQ}) OR subject:(${formattedQ}))`
+              : `(${formattedQ})`;
           const scope = state.iaFilter === 'magazines'
             ? '(collection:magazine_rack OR collection:pulpmagazinearchive OR collection:periodicals OR subject:magazine OR subject:periodicals)'
             : '(subject:illustrations OR subject:botanical OR subject:catalog OR subject:art OR collection:biodiversity OR mediatype:texts)';
-          const fullQ = `(${q}) AND mediatype:texts AND ${scope}`;
-          const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(fullQ)}&fl[]=identifier&fl[]=title&fl[]=date&fl[]=creator&fl[]=imagecount&sort[]=downloads+desc&rows=18&output=json`;
+          const fullQ = `${qFieldExpr} AND mediatype:texts AND ${scope}`;
+          const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(fullQ)}&fl[]=identifier&fl[]=title&fl[]=date&fl[]=creator&fl[]=imagecount&sort[]=downloads+desc&rows=24&page=${pager.page}&output=json`;
           const res = await fetch(url);
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const data = await res.json();
           const docs = (data.response && data.response.docs) || [];
-          state.iaResults = docs
+          const items = docs
             .filter(d => d.identifier)
             .map(d => ({
               identifier: d.identifier,
@@ -3858,10 +4445,40 @@
               creator: Array.isArray(d.creator) ? d.creator[0] : (d.creator || 'Internet Archive'),
               imagecount: Number(d.imagecount) || 0,
               thumb: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`
-            }));
-          renderMediaTabBody();
+            }))
+            .filter(it => {
+              if (state.searchFieldScope === 'artist') return matchesSearchPrecision(q, [it.creator], state.searchWholeWord);
+              if (state.searchFieldScope === 'subject' && state.searchWholeWord) return true; // Lucene quoted title/subject already matched exact word
+              return true;
+            });
+          pager.total = Number(data.response && data.response.numFound) || 0;
+          pager.page += 1;
+          pager.loading = false;
+          if (append) {
+            const startIdx = state.iaResults.length;
+            state.iaResults = state.iaResults.concat(items);
+            pager.hasMore = docs.length >= 24;
+            const grid = document.getElementById('archiveResultsContainer');
+            if (grid && items.length) {
+              const frag = document.createElement('div');
+              frag.innerHTML = renderIaCardsHtml(items, startIdx);
+              while (frag.firstChild) grid.appendChild(frag.firstChild);
+              bindIaCardClicks();
+            }
+            updateLoadMoreFooter('ia');
+          } else {
+            state.iaResults = items;
+            pager.hasMore = docs.length >= 24;
+            renderMediaTabBody();
+            if (!items.length) renderEmptyPrecisionFallback(q, 'Internet Archive', () => searchInternetArchive(q, false));
+          }
         } catch (err) {
-          renderArchiveStatus(`Could not reach Internet Archive right now (${err && err.message ? err.message : 'network error'}). Try again or paste an archive.org link directly.`);
+          pager.loading = false;
+          if (!append) {
+            renderArchiveStatus(`Could not reach Internet Archive right now (${err && err.message ? err.message : 'network error'}). Try again or paste an archive.org link directly.`);
+          } else {
+            updateLoadMoreFooter('ia');
+          }
         }
       }
 
@@ -4064,30 +4681,101 @@
         }
       }
 
-      async function searchUnsplash(query) {
+      async function searchUnsplash(query, append = false) {
         const q = (query || '').trim();
         if (!q) return;
         if (!state.unsplashKey) {
           showToast('Enter your free Unsplash Access Key first, or paste an image URL below');
           return;
         }
-        state.archiveQuery.unsplash = q;
-        renderArchiveStatus('Searching Unsplash...');
+        const pager = state.archivePager.unsplash;
+        if (append && (pager.loading || !pager.hasMore)) return;
+        if (!append) {
+          state.archiveQuery.unsplash = q;
+          pager.page = 1;
+          pager.hasMore = false;
+          pager.total = 0;
+          renderArchiveStatus('Searching Unsplash...');
+        }
+        pager.loading = true;
+        updateLoadMoreFooter('unsplash');
         try {
-          const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(q)}&per_page=15&client_id=${encodeURIComponent(state.unsplashKey)}`;
+          const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(q)}&per_page=20&page=${pager.page}&client_id=${encodeURIComponent(state.unsplashKey)}`;
           const res = await fetch(url);
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const data = await res.json();
-          state.archiveResults.unsplash = (data.results || []).map(p => ({
+          const items = (data.results || []).map(p => ({
             title: p.alt_description || p.description || 'Unsplash Photo',
             thumb: p.urls.small,
             full: p.urls.regular,
             credit: p.user ? `Photo by ${p.user.name}` : 'Unsplash'
           }));
-          renderMediaTabBody();
+          pager.total = Number(data.total) || 0;
+          pager.hasMore = data.total_pages ? pager.page < data.total_pages : items.length >= 20;
+          pager.page += 1;
+          pager.loading = false;
+          if (append) {
+            appendArchiveItems('unsplash', items);
+          } else {
+            state.archiveResults.unsplash = items;
+            renderMediaTabBody();
+          }
         } catch (err) {
-          renderArchiveStatus('Unsplash search failed. Verify your Access Key or paste a direct image URL.');
+          pager.loading = false;
+          if (!append) {
+            renderArchiveStatus('Unsplash search failed. Verify your Access Key or paste a direct image URL.');
+          } else {
+            updateLoadMoreFooter('unsplash');
+          }
         }
+      }
+
+      function appendArchiveItems(tabKey, newItems) {
+        const list = state.archiveResults[tabKey] || [];
+        const startIdx = list.length;
+        state.archiveResults[tabKey] = list.concat(newItems);
+        const grid = document.getElementById('archiveResultsContainer');
+        if (grid && newItems.length) {
+          const temp = document.createElement('div');
+          temp.innerHTML = renderArchiveCardsHtml(newItems, startIdx);
+          while (temp.firstChild) grid.appendChild(temp.firstChild);
+          bindArchiveCardClicks(state.archiveResults[tabKey]);
+        }
+        updateLoadMoreFooter(tabKey);
+      }
+
+      function updateLoadMoreFooter(tabKey) {
+        const wrap = document.getElementById('archiveLoadMoreWrap');
+        if (!wrap) return;
+        const pager = state.archivePager[tabKey];
+        const count = tabKey === 'ia' ? state.iaResults.length : (state.archiveResults[tabKey] || []).length;
+        if (!pager || !count) {
+          wrap.innerHTML = '';
+          return;
+        }
+        const totalTxt = pager.total > count ? ` of ${pager.total.toLocaleString()}` : '';
+        if (pager.loading) {
+          wrap.innerHTML = `<div class="py-3 text-center text-xs text-sky-300">Loading more results...</div>`;
+        } else if (pager.hasMore) {
+          wrap.innerHTML = `
+            <div class="pt-2 pb-1 flex flex-col items-center gap-1.5">
+              <div class="text-[11px] text-slate-400">Showing ${count}${totalTxt} results</div>
+              <button type="button" id="archiveLoadMoreBtn" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-medium border border-sky-400/30 transition">Load More Results</button>
+            </div>
+          `;
+          const btn = document.getElementById('archiveLoadMoreBtn');
+          if (btn) btn.addEventListener('click', () => loadMoreActiveArchive());
+        } else {
+          wrap.innerHTML = `<div class="py-2 text-center text-[11px] text-slate-500">Showing all ${count} loaded results</div>`;
+        }
+      }
+
+      function loadMoreActiveArchive() {
+        const tab = state.activeMediaTab;
+        if (tab === 'wikimedia') searchWikimedia(state.archiveQuery.wikimedia, true);
+        else if (tab === 'museums') searchMuseums(state.archiveQuery.museums, true);
+        else if (tab === 'ia' && !state.iaActiveItem) searchInternetArchive(state.iaQuery, true);
+        else if (tab === 'unsplash') searchUnsplash(state.archiveQuery.unsplash, true);
       }
 
       function renderArchiveStatus(msg) {
@@ -5597,6 +6285,8 @@
               <button type="submit" class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs shrink-0">Search</button>
             </form>
 
+            ${renderPrecisionBarHtml()}
+
             <div class="flex items-center gap-1.5 overflow-x-auto hide-scrollbar">
               ${iaChips.map(c => `<button type="button" data-iachip="${escapeHtml(c)}" class="ia-chip px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 whitespace-nowrap border border-white/5">${escapeHtml(c)}</button>`).join('')}
             </div>
@@ -5604,19 +6294,9 @@
             <p class="text-[11px] text-slate-400">Pick a magazine, select pages to import as layers, then use <strong>Extract Layer &amp; Keep Page</strong> or <strong>Bank &amp; Keep Page</strong> in Cutout to clip multiple items per page.</p>
 
             <div id="archiveResultsContainer" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              ${state.iaResults.length ? state.iaResults.map((item, idx) => `
-                <button type="button" data-iaidx="${idx}" class="ia-item-card group text-left rounded-xl overflow-hidden bg-slate-800/70 border border-white/10 hover:border-sky-400 transition">
-                  <div class="aspect-[3/4] bg-slate-900 overflow-hidden relative">
-                    <img src="${escapeHtml(item.thumb)}" alt="${escapeHtml(item.title)}" loading="lazy" class="w-full h-full object-cover group-hover:scale-105 transition" />
-                    ${item.imagecount ? `<span class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-slate-950/80 text-[10px] text-sky-300 border border-white/10">${item.imagecount} pgs</span>` : ''}
-                  </div>
-                  <div class="p-2">
-                    <div class="text-[11px] font-medium text-slate-100 truncate">${escapeHtml(item.title)}</div>
-                    <div class="text-[10px] text-slate-400 truncate">${escapeHtml([item.date, item.creator].filter(Boolean).join(' · '))}</div>
-                  </div>
-                </button>
-              `).join('') : '<div class="col-span-full py-6 text-center text-xs text-slate-400">Tap Search, pick a tag, or paste any archive.org link above.</div>'}
+              ${state.iaResults.length ? renderIaCardsHtml(state.iaResults, 0) : '<div class="col-span-full py-6 text-center text-xs text-slate-400">Tap Search, pick a tag, or paste any archive.org link above.</div>'}
             </div>
+            <div id="archiveLoadMoreWrap"></div>
           `;
 
           document.getElementById('iaDirectOpenBtn').addEventListener('click', () => {
@@ -5634,19 +6314,20 @@
               searchInternetArchive(btn.dataset.iachip);
             });
           });
-          mediaTabBody.querySelectorAll('.ia-item-card').forEach(btn => {
-            btn.addEventListener('click', () => {
-              const item = state.iaResults[Number(btn.dataset.iaidx)];
-              if (item) openIaMagazinePages(item.identifier, item.title, item.imagecount);
-            });
+          bindPrecisionBarEvents(mediaTabBody, () => {
+            const val = (document.getElementById('iaSearchInput').value || '').trim() || state.iaQuery;
+            if (val) searchInternetArchive(val, false);
           });
+          bindIaCardClicks();
+          updateLoadMoreFooter('ia');
           if (window.lucide) lucide.createIcons();
           return;
         }
 
         if (state.activeMediaTab === 'wikimedia') {
-          const chips = ['gothic ruins', 'stone texture', 'dramatic clouds', 'medieval armor', 'ancient statue', 'forest mist'];
+          const chips = ['gothic ruins', 'stone texture', 'trilobite', 'medieval armor', 'ancient statue', 'forest mist'];
           renderArchiveSearchView({
+            sourceKey: 'wikimedia',
             placeholder: 'Search Wikimedia Commons (CC0 / Public Domain / CC-BY)...',
             query: state.archiveQuery.wikimedia,
             chips,
@@ -5658,26 +6339,55 @@
         }
 
         if (state.activeMediaTab === 'museums') {
-          const chips = ['botanical', 'landscape', 'sculpture', 'armor', 'architecture', 'portrait'];
+          const chips = state.museumProvider === 'smithsonian'
+            ? ['sinensis', 'trilobite', 'butterfly', 'skull', 'fern', 'vessel']
+            : ['botanical', 'mountain', 'rose', 'vessel', 'armor', 'sculpture'];
           mediaTabBody.innerHTML = `
             <div class="flex items-center gap-1.5 overflow-x-auto hide-scrollbar">
               <button id="provCommonsArt" class="chip-btn ${state.museumProvider === 'commons_art' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">Commons Art &amp; Prints</button>
               <button id="provMet" class="chip-btn ${state.museumProvider === 'met' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">The Met Open Access</button>
               <button id="provArtic" class="chip-btn ${state.museumProvider === 'artic' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">Art Institute of Chicago</button>
+              <button id="provSmithsonian" class="chip-btn ${state.museumProvider === 'smithsonian' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">Smithsonian</button>
+              <button id="provVam" class="chip-btn ${state.museumProvider === 'vam' ? 'active' : 'bg-slate-800 text-slate-300'} px-3 py-1.5 rounded-lg text-xs whitespace-nowrap">V&amp;A Museum</button>
             </div>
-            <div id="museumSearchMount" class="space-y-3"></div>
+            ${state.museumProvider === 'smithsonian' ? `
+              <div class="bg-slate-800/40 rounded-xl p-2 border border-white/10 space-y-1.5">
+                <div class="flex items-center justify-between text-[10px] text-slate-400">
+                  <span>Visual objects &amp; specimens only (ledgers &amp; docs excluded)</span>
+                  <span>Optional free api.data.gov key</span>
+                </div>
+                <div class="flex gap-2">
+                  <input id="siKeyInput" type="password" value="${escapeHtml(state.smithsonianKey)}" placeholder="Optional api.data.gov key (1,000 searches/hr; uses DEMO_KEY if blank)" class="flex-1 min-w-0 bg-slate-900 text-slate-100 text-xs rounded-lg px-2.5 py-1.5 border border-white/10 focus:outline-none focus:border-sky-400" />
+                  <button id="saveSiKeyBtn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100 text-xs shrink-0">Save Key</button>
+                </div>
+              </div>
+            ` : ''}
+            <div id="museumSearchMount" class="space-y-2.5"></div>
           `;
-          document.getElementById('provCommonsArt').addEventListener('click', () => { state.museumProvider = 'commons_art'; renderMediaTabBody(); });
-          document.getElementById('provMet').addEventListener('click', () => { state.museumProvider = 'met'; renderMediaTabBody(); });
-          document.getElementById('provArtic').addEventListener('click', () => { state.museumProvider = 'artic'; renderMediaTabBody(); });
+          document.getElementById('provCommonsArt').addEventListener('click', () => switchMuseumProvider('commons_art'));
+          document.getElementById('provMet').addEventListener('click', () => switchMuseumProvider('met'));
+          document.getElementById('provArtic').addEventListener('click', () => switchMuseumProvider('artic'));
+          document.getElementById('provSmithsonian').addEventListener('click', () => switchMuseumProvider('smithsonian'));
+          document.getElementById('provVam').addEventListener('click', () => switchMuseumProvider('vam'));
+          const saveSiBtn = document.getElementById('saveSiKeyBtn');
+          if (saveSiBtn) {
+            saveSiBtn.addEventListener('click', () => {
+              state.smithsonianKey = (document.getElementById('siKeyInput').value || '').trim();
+              try { localStorage.setItem('bashcraft_si_key', state.smithsonianKey); } catch (e) {}
+              showToast(state.smithsonianKey ? 'Smithsonian API key saved locally' : 'Reverted to Smithsonian DEMO_KEY');
+            });
+          }
           renderArchiveSearchView({
             mount: document.getElementById('museumSearchMount'),
-            placeholder: 'Search public-domain museum archives...',
+            sourceKey: state.museumProvider,
+            placeholder: state.searchFieldScope === 'artist'
+              ? 'Search by artist, maker, or collector name...'
+              : 'Search titles, subjects, or species (e.g. rose, mountain, sinensis)...',
             query: state.archiveQuery.museums,
             chips,
             items: state.archiveResults.museums,
             onSearch: searchMuseums,
-            subNote: 'Pulls CC0 public-domain artworks directly from museum Open Access APIs.'
+            subNote: 'Filter by Title/Subject vs. Artist, Whole Word vs. Plurals, and collection category.'
           });
           return;
         }
@@ -5708,6 +6418,7 @@
               <div id="archiveResultsContainer" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1">
                 ${renderArchiveCardsHtml(state.archiveResults.unsplash)}
               </div>
+              <div id="archiveLoadMoreWrap"></div>
             </div>
           `;
 
@@ -5726,43 +6437,145 @@
             searchUnsplash(document.getElementById('unsplashQueryInput').value);
           });
           bindArchiveCardClicks(state.archiveResults.unsplash);
+          updateLoadMoreFooter('unsplash');
         }
       }
 
-      function renderArchiveSearchView({ mount, placeholder, query, chips, items, onSearch, subNote }) {
+      function renderIaCardsHtml(items, startIdx = 0) {
+        return items.map((item, i) => `
+          <button type="button" data-iaidx="${startIdx + i}" class="ia-item-card group text-left rounded-xl overflow-hidden bg-slate-800/70 border border-white/10 hover:border-sky-400 transition">
+            <div class="aspect-[3/4] bg-slate-900 overflow-hidden relative">
+              <img src="${escapeHtml(item.thumb)}" alt="${escapeHtml(item.title)}" loading="lazy" class="w-full h-full object-cover group-hover:scale-105 transition" />
+              ${item.imagecount ? `<span class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-slate-950/80 text-[10px] text-sky-300 border border-white/10">${item.imagecount} pgs</span>` : ''}
+            </div>
+            <div class="p-2">
+              <div class="text-[11px] font-medium text-slate-100 truncate">${escapeHtml(item.title)}</div>
+              <div class="text-[10px] text-slate-400 truncate">${escapeHtml([item.date, item.creator].filter(Boolean).join(' · '))}</div>
+            </div>
+          </button>
+        `).join('');
+      }
+
+      function bindIaCardClicks() {
+        mediaTabBody.querySelectorAll('.ia-item-card').forEach(btn => {
+          if (btn.dataset.iaBound) return;
+          btn.dataset.iaBound = '1';
+          btn.addEventListener('click', () => {
+            const item = state.iaResults[Number(btn.dataset.iaidx)];
+            if (item) openIaMagazinePages(item.identifier, item.title, item.imagecount);
+          });
+        });
+      }
+
+      function renderPrecisionBarHtml() {
+        const sc = state.searchFieldScope;
+        const ww = state.searchWholeWord;
+        return `
+          <div class="flex items-center justify-between gap-1.5 overflow-x-auto hide-scrollbar">
+            <div class="flex items-center gap-1 bg-slate-900/80 p-0.5 rounded-lg border border-white/10 shrink-0">
+              <button type="button" data-fscope="subject" class="fscope-btn px-2 py-1 rounded-md text-[11px] whitespace-nowrap transition ${sc === 'subject' ? 'bg-sky-500 text-slate-950 font-semibold' : 'text-slate-300 hover:bg-white/5'}">Title &amp; Subject</button>
+              <button type="button" data-fscope="artist" class="fscope-btn px-2 py-1 rounded-md text-[11px] whitespace-nowrap transition ${sc === 'artist' ? 'bg-sky-500 text-slate-950 font-semibold' : 'text-slate-300 hover:bg-white/5'}">Artist / Maker</button>
+              <button type="button" data-fscope="all" class="fscope-btn px-2 py-1 rounded-md text-[11px] whitespace-nowrap transition ${sc === 'all' ? 'bg-sky-500 text-slate-950 font-semibold' : 'text-slate-300 hover:bg-white/5'}">All Text</button>
+            </div>
+            <button type="button" data-ww-toggle="1" class="ww-toggle-btn px-2.5 py-1 rounded-lg text-[11px] whitespace-nowrap border shrink-0 transition ${ww ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40 font-medium' : 'bg-slate-800 text-slate-400 border-white/10 hover:text-slate-200'}">
+              ${ww ? 'Whole Word: ON' : 'Whole Word: OFF'}
+            </button>
+          </div>
+        `;
+      }
+
+      function bindPrecisionBarEvents(container, onTriggerSearch) {
+        container.querySelectorAll('.fscope-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            state.searchFieldScope = btn.dataset.fscope;
+            renderMediaTabBody();
+            if (onTriggerSearch) onTriggerSearch();
+          });
+        });
+        const wwBtn = container.querySelector('.ww-toggle-btn');
+        if (wwBtn) {
+          wwBtn.addEventListener('click', () => {
+            state.searchWholeWord = !state.searchWholeWord;
+            renderMediaTabBody();
+            if (onTriggerSearch) onTriggerSearch();
+          });
+        }
+      }
+
+      function renderArchiveSearchView({ mount, sourceKey, placeholder, query, chips, items, onSearch, subNote }) {
         const target = mount || mediaTabBody;
+        const catOptions = SOURCE_CATEGORY_FILTERS[sourceKey] || [];
+        const activeCat = state.sourceCategoryFilter[sourceKey] || 'all';
+
         target.innerHTML = `
           <form id="archiveSearchForm" class="flex gap-2">
             <input id="archiveSearchInput" type="search" value="${escapeHtml(query)}" placeholder="${escapeHtml(placeholder)}" class="flex-1 bg-slate-900 text-slate-100 text-xs rounded-xl px-3 py-2.5 border border-white/10 focus:outline-none focus:border-sky-400" />
             <button type="submit" class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs shrink-0">Search</button>
           </form>
-          <div class="flex items-center gap-1.5 overflow-x-auto hide-scrollbar">
-            ${chips.map(c => `<button type="button" data-chip="${escapeHtml(c)}" class="search-chip px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 whitespace-nowrap border border-white/5">${escapeHtml(c)}</button>`).join('')}
-          </div>
-          <p class="text-[11px] text-slate-400">${escapeHtml(subNote)}</p>
+
+          ${renderPrecisionBarHtml()}
+
+          ${catOptions.length ? `
+            <div class="flex items-center gap-1.5 overflow-x-auto hide-scrollbar">
+              ${catOptions.map(cat => `
+                <button type="button" data-srccat="${escapeHtml(cat.id)}" class="src-cat-btn px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap border transition ${activeCat === cat.id ? 'bg-indigo-500/30 text-indigo-200 border-indigo-400/60 font-semibold' : 'bg-slate-800/90 hover:bg-slate-700 text-slate-300 border-white/10'}">${escapeHtml(cat.label)}</button>
+              `).join('')}
+            </div>
+          ` : ''}
+
+          ${!items.length ? `
+            <div class="flex items-center gap-1.5 overflow-x-auto hide-scrollbar">
+              <span class="text-[10px] text-slate-500 shrink-0">Try:</span>
+              ${chips.map(c => `<button type="button" data-chip="${escapeHtml(c)}" class="search-chip px-2 py-0.5 rounded-full bg-slate-800/60 hover:bg-slate-700 text-[10px] text-slate-300 whitespace-nowrap border border-white/5">${escapeHtml(c)}</button>`).join('')}
+            </div>
+            <p class="text-[11px] text-slate-400">${escapeHtml(subNote)}</p>
+          ` : ''}
+
           <div id="archiveResultsContainer" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-            ${items.length ? renderArchiveCardsHtml(items) : '<div class="col-span-full py-6 text-center text-xs text-slate-400">Tap Search or pick a tag above to browse free images.</div>'}
+            ${items.length ? renderArchiveCardsHtml(items, 0) : '<div class="col-span-full py-6 text-center text-xs text-slate-400">Tap Search, pick a category filter, or tap an idea above.</div>'}
           </div>
+          <div id="archiveLoadMoreWrap"></div>
         `;
+
+        const triggerFromCurrentInput = () => {
+          const inp = target.querySelector('#archiveSearchInput');
+          onSearch(inp ? inp.value : query, false);
+        };
+
         target.querySelector('#archiveSearchForm').addEventListener('submit', (e) => {
           e.preventDefault();
-          onSearch(target.querySelector('#archiveSearchInput').value);
+          triggerFromCurrentInput();
         });
+
+        bindPrecisionBarEvents(target, triggerFromCurrentInput);
+
+        target.querySelectorAll('.src-cat-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            state.sourceCategoryFilter[sourceKey] = btn.dataset.srccat;
+            const inp = target.querySelector('#archiveSearchInput');
+            const currentVal = inp ? inp.value.trim() : (query || '').trim();
+            renderMediaTabBody();
+            onSearch(currentVal, false);
+          });
+        });
+
         target.querySelectorAll('.search-chip').forEach(btn => {
           btn.addEventListener('click', () => {
             target.querySelector('#archiveSearchInput').value = btn.dataset.chip;
-            onSearch(btn.dataset.chip);
+            onSearch(btn.dataset.chip, false);
           });
         });
         bindArchiveCardClicks(items);
+        updateLoadMoreFooter(state.activeMediaTab);
       }
 
-      function renderArchiveCardsHtml(items) {
+      function renderArchiveCardsHtml(items, startIdx = 0) {
         if (!items || !items.length) return '';
-        return items.map((item, idx) => `
-          <button data-arch-idx="${idx}" class="arch-card group text-left rounded-xl overflow-hidden bg-slate-800/70 border border-white/10 hover:border-sky-400 transition">
-            <div class="aspect-square bg-slate-900 overflow-hidden">
+        return items.map((item, i) => `
+          <button data-arch-idx="${startIdx + i}" class="arch-card group text-left rounded-xl overflow-hidden bg-slate-800/70 border border-white/10 hover:border-sky-400 transition">
+            <div class="aspect-square bg-slate-900 overflow-hidden relative">
               <img src="${escapeHtml(item.thumb)}" data-fallback="${escapeHtml(item.fallback || '')}" alt="${escapeHtml(item.title)}" loading="lazy" referrerpolicy="no-referrer" class="arch-thumb-img w-full h-full object-cover group-hover:scale-105 transition" />
+              ${item.badge ? `<span class="absolute top-1.5 left-1.5 max-w-[85%] truncate px-1.5 py-0.5 rounded bg-slate-950/75 text-[9px] text-slate-200 border border-white/10">${escapeHtml(item.badge)}</span>` : ''}
             </div>
             <div class="p-2">
               <div class="text-[11px] font-medium text-slate-100 truncate">${escapeHtml(item.title)}</div>
@@ -5774,6 +6587,8 @@
 
       function bindArchiveCardClicks(items) {
         mediaTabBody.querySelectorAll('.arch-thumb-img').forEach(img => {
+          if (img.dataset.errBound) return;
+          img.dataset.errBound = '1';
           img.addEventListener('error', () => {
             const fb = img.dataset.fallback;
             if (fb && img.src !== fb) {
@@ -5783,8 +6598,15 @@
           });
         });
         mediaTabBody.querySelectorAll('.arch-card').forEach(btn => {
+          if (btn.dataset.cardBound) return;
+          btn.dataset.cardBound = '1';
           btn.addEventListener('click', () => {
-            const item = items[Number(btn.dataset.archIdx)];
+            const list = state.activeMediaTab === 'wikimedia'
+              ? state.archiveResults.wikimedia
+              : state.activeMediaTab === 'museums'
+                ? state.archiveResults.museums
+                : state.archiveResults.unsplash;
+            const item = (list || items)[Number(btn.dataset.archIdx)];
             if (item) addImageFromUrl(item.full, item.title, { fallbackUrl: item.fallback || item.thumb });
           });
         });
@@ -5913,9 +6735,23 @@
         });
       });
 
+      function bindSafeBackdropClose(modalEl, onClose) {
+        let downOnBackdrop = false;
+        modalEl.addEventListener('pointerdown', (e) => { downOnBackdrop = (e.target === modalEl); });
+        modalEl.addEventListener('click', (e) => {
+          if (downOnBackdrop && e.target === modalEl) onClose();
+          downOnBackdrop = false;
+        });
+      }
+
       // Media Modal
       document.getElementById('closeMediaModal').addEventListener('click', closeMediaModal);
-      mediaModal.addEventListener('click', (e) => { if (e.target === mediaModal) closeMediaModal(); });
+      bindSafeBackdropClose(mediaModal, closeMediaModal);
+      mediaTabBody.addEventListener('scroll', () => {
+        if (mediaTabBody.scrollTop + mediaTabBody.clientHeight >= mediaTabBody.scrollHeight - 240) {
+          loadMoreActiveArchive();
+        }
+      });
       document.querySelectorAll('.media-tab').forEach(tab => {
         tab.addEventListener('click', () => {
           state.activeMediaTab = tab.dataset.tab;
@@ -5935,7 +6771,7 @@
         updateExportPreview();
       });
       document.getElementById('closeExportModal').addEventListener('click', () => exportModal.classList.add('hidden'));
-      exportModal.addEventListener('click', (e) => { if (e.target === exportModal) exportModal.classList.add('hidden'); });
+      bindSafeBackdropClose(exportModal, () => exportModal.classList.add('hidden'));
       document.getElementById('fmtPngBtn').addEventListener('click', () => {
         state.exportFormat = 'png';
         document.getElementById('fmtPngBtn').classList.add('active');
